@@ -174,10 +174,14 @@ the standing engineering and substantive gates above.
 
 The host/CLI refresh additionally requires the separately invoked
 `prove_query_host.py` on both supported interpreters, in each interpreter's host
-part after the four restart triplets and before proof completion. It requires exactly 17 named cases in
+part after the four restart triplets and before proof completion. It requires all
+21 named cases. The original 17 remain in
 `query_host_acceptance.py`: the 16 existing host cases and the public CLI case
-using the real Unix socket. `query_host_fault.py` is support code, not a second
-acceptance module. Missing, extra, duplicate, failed or skipped cases prevent
+using the real Unix socket. Four more exercise paired claim reads, complete engine
+capture, owner correction and post-acceptance assessment. All four rely on the
+same short private socket path. The confined runner keeps its filesystem,
+process and network restrictions. The fault injector remains support code.
+Missing, extra, duplicate, failed or skipped cases prevent
 proof completion. Default installed discovery does not select these cases.
 This adds no runner, deadline, privilege or release
 route. The helper keeps its existing40-command cap; current host composition and

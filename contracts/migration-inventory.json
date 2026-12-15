@@ -269,6 +269,22 @@
     {
       "filename": "0067_checkpoint_restore.sql",
       "sha256": "42d4dc6415f0f5f66eca2cfc6537b3fd7ed42f403799ccf4399b6ed0ed07e295"
+    },
+    {
+      "filename": "0068_enrollment_claim_read.sql",
+      "sha256": "0c477980bbaecb0d65cad28ec78327cfdbfad15991265dce2ef1c2454ecf51fc"
+    },
+    {
+      "filename": "0069_enrolled_engine_claim_source.sql",
+      "sha256": "6022c2f1158e7216580ca3817af31605af8439a2f53fee3649130039fc286658"
+    },
+    {
+      "filename": "0070_live_engine_dependencies.sql",
+      "sha256": "4d794cc411987105660e5ee4bb89cc4036cc25f1b6df8b1eb415fd253c90ddc6"
+    },
+    {
+      "filename": "0071_owner_claim_history.sql",
+      "sha256": "baa7c4cbe97f9aa3101a188abca2eeedea300f5ecabb2b44c752b3d2134af9d3"
     }
   ]
 }

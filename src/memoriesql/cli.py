@@ -27,6 +27,13 @@ from psycopg.errors import (
 from pydantic import BaseModel
 
 from memoriesql import __version__
+from memoriesql.application.assessed_relation_lifecycle import (
+    AssessedRelationEventRefusal,
+    BeadRelationsInspectionV3,
+    InspectBeadRelationsV3,
+    ProjectedAssertion,
+    RecordAssessedRelationEvent,
+)
 from memoriesql.application.authorization import LocalCredential
 from memoriesql.application.local_client_pairing import (
     LocalClientPairing,
@@ -38,7 +45,13 @@ from memoriesql.application.personal_local_initialization import (
     PersonalLocalInitialization,
 )
 from memoriesql.application.relation_inspection import InspectBeadRelationsV2
+from memoriesql.application.relation_lifecycle import (
+    InspectBeadRelations,
+    ReadClaimCandidates,
+    RecordClaimEvent,
+)
 from memoriesql.application.source_enrollment import (
+    ConfigureEnrollmentClaimRead,
     EnrollExactSource,
     GrantExactSource,
     RevokeExactSource,
@@ -54,6 +67,9 @@ from memoriesql.contracts import (
     contract_inventory,
     get_contract,
 )
+from memoriesql.infrastructure.postgres.assessed_relation_lifecycle import (
+    PostgresAssessedRelationLifecycle,
+)
 from memoriesql.infrastructure.postgres.local_client_pairing import (
     PairingRevisionConflict,
     PostgresLocalClientPairing,
@@ -65,6 +81,9 @@ from memoriesql.infrastructure.postgres.personal_local_initialization import (
     PostgresPersonalLocalInitialization,
     initialization_identities,
 )
+from memoriesql.infrastructure.postgres.relation_lifecycle import (
+    PostgresRelationLifecycle,
+)
 from memoriesql.infrastructure.postgres.source_enrollment import (
     PostgresSourceEnrollment,
     SourceAuthorityBusy,
@@ -72,6 +91,7 @@ from memoriesql.infrastructure.postgres.source_enrollment import (
 from memoriesql.infrastructure.results_broker import PROTOCOL_VERSION
 from memoriesql.infrastructure.results_broker.client import BrokerTransport
 from memoriesql.infrastructure.results_broker.readers import DirectReadTransport
+from memoriesql.infrastructure.results_broker.wire import CLAIM_READ_UNAVAILABLE
 from memoriesql.query_client import (
     MAX_PARAMETER_FILE_BYTES,
     MAX_SQL_BYTES,
@@ -158,7 +178,8 @@ def _parser() -> argparse.ArgumentParser:
     capabilities.add_argument("--json", action="store_true")
 
     inspect = commands.add_parser(
-        "inspect", help="Read one authorized stored bead (owner-only; agents use query)."
+        "inspect",
+        help="Read one authorized stored bead (owner-only; agents use query).",
     )
     inspect.add_argument("bead_id", type=UUID)
     inspect.add_argument("--json", action="store_true")
@@ -178,6 +199,69 @@ def _parser() -> argparse.ArgumentParser:
     relations.add_argument("--known-at", type=_aware_time)
     relations.add_argument("--json", action="store_true")
 
+    relationships = commands.add_parser(
+        "relationship-review",
+        help="Inspect evidence and review assessed relationships as the local owner.",
+    ).add_subparsers(dest="relationship_command", required=True)
+    review = relationships.add_parser(
+        "inspect",
+        help="Show assessed relationships, current support, evidence and prior decisions.",
+    )
+    review.add_argument("bead_id", type=UUID)
+    review.add_argument("--known-at", type=_aware_time)
+    review.add_argument("--json", action="store_true")
+    decision = relationships.add_parser(
+        "record",
+        allow_abbrev=False,
+        help="Dispute, confirm or permanently retract an accepted relationship.",
+        description=(
+            "Use dispute to reject a relationship reversibly, confirm to restore support "
+            "when eligible, or retract to withdraw it permanently. Each change requires "
+            "a reason, evidence from both endpoints and the inspected head token."
+        ),
+    )
+    decision.add_argument("bead_id", type=UUID)
+    decision.add_argument(
+        "--request-file",
+        required=True,
+        type=Path,
+        help="RecordAssessedRelationEvent JSON for this exact decision.",
+    )
+    decision.add_argument(
+        "--confirm", action="store_true", help="Authorize the specified action."
+    )
+    decision.add_argument("--json", action="store_true")
+
+    claims = commands.add_parser(
+        "claims", help="Inspect or review accepted claims as the local owner."
+    ).add_subparsers(dest="claim_command", required=True)
+    history = claims.add_parser(
+        "inspect",
+        help="Show supported claims, competing branches and recorded changes.",
+    )
+    history.add_argument("bead_id", type=UUID)
+    history.add_argument("--known-at", type=_aware_time)
+    history.add_argument("--json", action="store_true")
+    record = claims.add_parser(
+        "record", allow_abbrev=False, help="Append an evidence-backed owner judgment."
+    )
+    record.add_argument("bead_id", type=UUID)
+    record.add_argument("--related-bead-id", type=UUID)
+    record.add_argument("--request-file", required=True, type=Path)
+    record.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Confirm this exact change. A retraction permanently withdraws its target claim.",
+    )
+    record.add_argument("--json", action="store_true")
+
+    claim_candidates = commands.add_parser(
+        "claim-candidates",
+        help="Read claims supported by a paired agent's delivered citation.",
+    )
+    claim_candidates.add_argument("--request-file", required=True, type=Path)
+    claim_candidates.add_argument("--json", action="store_true")
+
     sources = commands.add_parser(
         "sources", help="Manage one explicitly selected source with current authority."
     )
@@ -189,6 +273,13 @@ def _parser() -> argparse.ArgumentParser:
         )
         operation.add_argument("--request-file", required=True, type=Path)
         operation.add_argument("--json", action="store_true")
+
+    claim_read = source_commands.add_parser(
+        "claim-read",
+        help="Read the source/pairing setting or set enabled at its expected revision.",
+    )
+    claim_read.add_argument("--request-file", required=True, type=Path)
+    claim_read.add_argument("--json", action="store_true")
 
     init = commands.add_parser(
         "init", help="Initialize the single personal-local owner once, as an operator."
@@ -358,14 +449,238 @@ def _selection(path: Path) -> StoredEvidenceSelection:
     return _request_file(path, StoredEvidenceSelection)
 
 
-def _request_file[RequestModel: BaseModel](
-    path: Path, model: type[RequestModel]
-) -> RequestModel:
+def _request_bytes(path: Path) -> bytes:
     with path.open("rb") as file:
         data = file.read(8193)
     if len(data) > 8192:
         raise ValueError("request file exceeds 8192 bytes")
-    return model.model_validate_json(data)
+    return data
+
+
+def _request_file[RequestModel: BaseModel](
+    path: Path, model: type[RequestModel]
+) -> RequestModel:
+    return model.model_validate_json(_request_bytes(path))
+
+
+def _review_fields(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Reject ambiguous instructions, including duplicate keys in evidence.
+    fields = dict(items)
+    if len(fields) != len(items):
+        raise ValueError("duplicate review field")
+    return fields
+
+
+def _review_supports_relationship(
+    edge: ProjectedAssertion, event: RecordAssessedRelationEvent
+) -> bool:
+    # An assessment may cite one endpoint or only its separate basis.
+    # Keep the original exact pins for every group it did cite. Supplement
+    # only missing endpoints, using their immutable statement IDs. SQL
+    # verifies every submitted unit/hash and all current evidence authority.
+    cited = {
+        (p.statement_id, p.source_unit_id, p.content_sha256) for p in edge.evidence
+    }
+    pins = {(p.statement_id, p.source_unit_id, p.content_hash) for p in event.evidence}
+    supplemental: set[UUID] = set()
+    for endpoint in (edge.source_statements, edge.target_statements):
+        ids = {s.statement_id for s in endpoint}
+        originals = {pin for pin in cited if pin[0] in ids}
+        if originals:
+            if pins.isdisjoint(originals):
+                return False
+        else:
+            if not any(pin[0] in ids for pin in pins):
+                return False
+            supplemental.update(ids)
+    basis = {s.statement_id for s in edge.basis_statements}
+    basis_pins = {pin for pin in cited if pin[0] in basis}
+    if basis_pins and pins.isdisjoint(basis_pins):
+        return False
+    return bool(cited & pins) and all(pin[0] in supplemental for pin in pins - cited)
+
+
+def _relationship_review(
+    args: argparse.Namespace, environment: Mapping[str, str]
+) -> BaseModel | dict[str, Any]:
+    configured = _local_read_configuration(environment)
+    if configured is None or environment.get("MEMORIESQL_RESULTS_SOCKET"):
+        return {"outcome": "unavailable", "reason": "local_owner_required"}
+
+    event = None
+    if args.relationship_command == "record":
+        if not args.confirm:
+            return {
+                "outcome": "failed",
+                "reason": "relationship_review_confirmation_required",
+            }
+        try:
+            raw = json.loads(
+                _request_bytes(args.request_file), object_pairs_hook=_review_fields
+            )
+            event = RecordAssessedRelationEvent.model_validate(raw)
+            if not event.evidence:
+                raise ValueError
+        except (OSError, ValueError, RecursionError, OverflowError):
+            return {"outcome": "failed", "reason": "invalid_relationship_review"}
+
+    database, credential_sha256, workspace_id = configured
+    unavailable = {"outcome": "unavailable", "reason": "resource_unavailable"}
+    submitted = False
+    try:
+        with psycopg.connect(database, autocommit=True) as connection:
+            lifecycle = PostgresAssessedRelationLifecycle(
+                connection,
+                credential_sha256=credential_sha256,
+                workspace_id=workspace_id,
+            )
+            view = lifecycle.inspect_relations(
+                InspectBeadRelationsV3(
+                    contract_version=3,
+                    bead_id=args.bead_id,
+                    known_at=args.known_at if event is None else None,
+                ),
+                owner_only=True,
+            )
+            if event is None or not isinstance(view, BeadRelationsInspectionV3):
+                return view
+
+            # Only an accepted, incident assessment can be governed here. Bind
+            # exact evidence to BOTH endpoints, even for dispute and retraction.
+            for edge in view.relations:
+                if edge.relation_id == event.relation_id:
+                    break
+            else:
+                return unavailable
+            if (
+                edge.kind != "assessed"
+                or edge.acceptance != "accepted"
+                or args.bead_id not in (edge.source_bead_id, edge.target_bead_id)
+            ):
+                return unavailable
+            if not _review_supports_relationship(edge, event):
+                return unavailable
+
+            # SQL reauthorizes under lock and resolves exact idempotent replay
+            # before validating the expected head. Never preempt replay here.
+            submitted = True
+            receipt = lifecycle.record_event(event, owner_only=True)
+            if isinstance(receipt, AssessedRelationEventRefusal):
+                return unavailable if receipt.error == "unavailable" else receipt
+            return {"outcome": "available", "receipt": receipt.model_dump(mode="json")}
+    except (
+        PermissionError,
+        InsufficientPrivilege,
+        InvalidAuthorizationSpecification,
+        NoDataFound,
+    ):
+        return unavailable
+    except Exception as error:
+        if submitted and _commit_outcome_unknown(error):
+            return {
+                "outcome": "failed",
+                "reason": "relationship_review_outcome_unknown",
+            }
+        return {"outcome": "failed", "reason": "relationship_review_failed"}
+
+
+def _claim_review(
+    args: argparse.Namespace, environment: Mapping[str, str]
+) -> BaseModel | dict[str, Any]:
+    # The paired result host has no owner mutation or claim-history route.
+    configured = _local_read_configuration(environment)
+    if configured is None or environment.get("MEMORIESQL_RESULTS_SOCKET"):
+        return {"outcome": "unavailable", "reason": "local_owner_required"}
+
+    event = None
+    if args.claim_command == "record":
+        if not args.confirm:
+            return {"outcome": "failed", "reason": "claim_review_confirmation_required"}
+        try:
+            raw = json.loads(
+                _request_bytes(args.request_file), object_pairs_hook=_review_fields
+            )
+            event = RecordClaimEvent.model_validate(raw)
+            if (
+                not event.evidence
+                or not event.idempotency_key.strip()
+                or "expected_last_event_id" not in event.model_fields_set
+                or (event.related_claim_id is None) != (args.related_bead_id is None)
+                or (
+                    event.effective_at is not None
+                    and event.effective_at.utcoffset() is None
+                )
+            ):
+                raise ValueError
+        except (OSError, ValueError, RecursionError):
+            return {"outcome": "failed", "reason": "invalid_claim_review"}
+
+    database, credential_sha256, workspace_id = configured
+    unavailable = {"outcome": "unavailable", "reason": "resource_unavailable"}
+    submitted = False
+    try:
+        with psycopg.connect(database, autocommit=True) as connection:
+            lifecycle = PostgresRelationLifecycle(
+                connection,
+                credential_sha256=credential_sha256,
+                workspace_id=workspace_id,
+            )
+            if event is None:
+                return lifecycle.inspect_owner_claims(
+                    InspectBeadRelations(bead_id=args.bead_id, known_at=args.known_at),
+                )
+
+            # The generic lifecycle allows additional evidence. Owner review
+            # requires at least one supporting statement for EACH selected
+            # claim and refuses unrelated statements. Accepted links are
+            # immutable. SQL checks the exact unit/hash, present authority,
+            # idempotency and revision under the native command's locks.
+            targets = [(args.bead_id, event.claim_id)]
+            if event.related_claim_id is not None:
+                targets.append((args.related_bead_id, event.related_claim_id))
+            pins = {pin.statement_id for pin in event.evidence}
+            supported: set[UUID] = set()
+            for bead_id, claim_id in targets:
+                review = lifecycle.inspect_owner_claims(
+                    InspectBeadRelations(bead_id=bead_id)
+                )
+                if review.outcome == "budget_exhausted":
+                    return review
+                statements = {
+                    s.statement_id
+                    for claim in review.claims
+                    if claim.claim_id == claim_id
+                    for s in claim.statements
+                }
+                if not pins.intersection(statements):
+                    return unavailable
+                supported.update(statements)
+            if not pins <= supported:
+                return unavailable
+
+            submitted = True
+            receipt = lifecycle.record_owner_claim_event(event)
+            return {"outcome": "available", "receipt": receipt.model_dump(mode="json")}
+    except (
+        PermissionError,
+        InsufficientPrivilege,
+        InvalidAuthorizationSpecification,
+        NoDataFound,
+    ):
+        return unavailable
+    except psycopg.errors.UniqueViolation:
+        return {"outcome": "failed", "reason": "claim_review_key_conflict"}
+    except (
+        psycopg.errors.SerializationFailure,
+        psycopg.errors.ObjectNotInPrerequisiteState,
+    ):
+        return {"outcome": "failed", "reason": "claim_review_conflict"}
+    except Exception as error:
+        # An interrupted COMMIT may already have succeeded. Never mint a
+        # replacement key, retry here, or copy server diagnostics to stdout.
+        if submitted and _commit_outcome_unknown(error):
+            return {"outcome": "failed", "reason": "claim_review_outcome_unknown"}
+        return {"outcome": "failed", "reason": "claim_review_failed"}
 
 
 def _source_authority(
@@ -386,6 +701,10 @@ def _source_authority(
                 return authority.enroll(EnrollExactSource.model_validate(request))
             if action == "grant":
                 return authority.grant(GrantExactSource.model_validate(request))
+            if action == "claim-read":
+                return authority.configure_claim_read(
+                    ConfigureEnrollmentClaimRead.model_validate(request)
+                )
             return authority.revoke(RevokeExactSource.model_validate(request))
     except (
         PermissionError,
@@ -455,7 +774,10 @@ def _pair_client(
     except OSError:
         return {"outcome": "failed", "reason": "secret_file_unavailable"}
     receipt: LocalClientPairing | None = None
-    refusal: dict[str, object] = {"outcome": "failed", "reason": "client_pairing_failed"}
+    refusal: dict[str, object] = {
+        "outcome": "failed",
+        "reason": "client_pairing_failed",
+    }
     try:
         connection = psycopg.connect(database, autocommit=True)
     except Exception:
@@ -592,6 +914,8 @@ def _revoke_client(
         if _commit_outcome_unknown(error):
             return {"outcome": "failed", "reason": "revocation_outcome_unknown"}
         return {"outcome": "failed", "reason": "client_revocation_failed"}
+
+
 def _results_transport(environment: Mapping[str, str]) -> ResultsTransport | None:
     """The query host client, else the in-process executor of a trusted host.
 
@@ -1012,6 +1336,25 @@ def main(arguments: Sequence[str] | None = None) -> int:
     if args.command == "broker":
         return _broker(args)
 
+    if args.command == "relationship-review":
+        return _emit_result(_relationship_review(args, os.environ), machine=args.json)
+
+    if args.command == "claims":
+        return _emit_result(_claim_review(args, os.environ), machine=args.json)
+
+    if args.command == "claim-candidates":
+        host = _query_host(os.environ)
+        reply = CLAIM_READ_UNAVAILABLE
+        if host is not None:
+            try:
+                selection = _request_file(args.request_file, ReadClaimCandidates)
+                reply = host.read(
+                    "claim_candidates", selection.model_dump_json().encode("utf-8")
+                )
+            except (OSError, ValueError):
+                pass
+        return _emit_reply(reply, machine=args.json)
+
     if args.command == "sources":
         if args.source_command is None:
             return _emit_result(
@@ -1024,6 +1367,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 source_request = _request_file(args.request_file, EnrollExactSource)
             elif args.source_command == "grant":
                 source_request = _request_file(args.request_file, GrantExactSource)
+            elif args.source_command == "claim-read":
+                source_request = _request_file(
+                    args.request_file, ConfigureEnrollmentClaimRead
+                )
             else:
                 source_request = _request_file(args.request_file, RevokeExactSource)
         except (OSError, ValueError):

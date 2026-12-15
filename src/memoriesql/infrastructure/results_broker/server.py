@@ -12,8 +12,11 @@ reachable from this socket.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import re
 import signal
 import socket
 import stat
@@ -33,6 +36,7 @@ from psycopg.errors import InsufficientPrivilege
 
 from memoriesql.application.agent_sql_catalog import SqlAdmissionError
 from memoriesql.application.authorization import LocalCredential
+from memoriesql.application.relation_lifecycle import CLAIM_CANDIDATES_MAX_BYTES
 from memoriesql.domain.authorization import PrincipalKind
 from memoriesql.infrastructure.postgres.agent_sql_authority import (
     QueryAuthorityProfile,
@@ -49,6 +53,9 @@ from memoriesql.infrastructure.postgres.authorization import (
 from memoriesql.infrastructure.postgres.query_reader_provisioning import (
     reviewed_query_reader_profile,
 )
+from memoriesql.infrastructure.results_broker.claim_discovery import (
+    discover_claim_statements,
+)
 from memoriesql.infrastructure.results_broker.config import (
     BrokerConfig,
     ConfigurationRefused,
@@ -60,10 +67,9 @@ from memoriesql.infrastructure.results_broker.registry import (
     record_run,
 )
 from memoriesql.infrastructure.results_broker.wire import (
+    DISCOVER_CLAIM_STATEMENTS,
     MAX_FRAME_BYTES,
     MAX_HEADER_BYTES,
-    READ_OPERATIONS,
-    READ_UNAVAILABLE_REPLY,
     UNAVAILABLE_REPLY,
     FrameError,
     PeerIdentityUnavailable,
@@ -73,6 +79,7 @@ from memoriesql.infrastructure.results_broker.wire import (
     peer_uid,
     receive_frame,
     send_frame,
+    unavailable_reply,
 )
 
 EXIT_OK = 0
@@ -446,9 +453,7 @@ class Server:
             outcome = "host_error"
             self._reply(
                 connection,
-                READ_UNAVAILABLE_REPLY
-                if operation in READ_OPERATIONS
-                else UNAVAILABLE_REPLY,
+                unavailable_reply(operation),
             )
         finally:
             connection.close()
@@ -475,14 +480,20 @@ class Server:
             pass
 
     def _dispatch(self, header: RequestHeader, body: bytes) -> bytes:
-        refusal = (
-            READ_UNAVAILABLE_REPLY
-            if header.operation in READ_OPERATIONS
-            else UNAVAILABLE_REPLY
-        )
+        refusal = unavailable_reply(header.operation)
         config = self._host.config
         if header.workspace_id != config.workspace_id:
             return refusal
+        if header.operation == DISCOVER_CLAIM_STATEMENTS:
+            # Authenticate before parsing coordinates or touching either database role.
+            pin = config.claim_bridge_sha256
+            if pin is None or not 65 < len(body) <= 65 + CLAIM_CANDIDATES_MAX_BYTES:
+                return refusal
+            if body[64:65] != b"\n" or not re.fullmatch(b"[a-f0-9]{64}", body[:64]):
+                return refusal
+            if not hmac.compare_digest(hashlib.sha256(body[:64]).hexdigest(), pin):
+                return refusal
+            body = body[65:]
         try:
             credential_sha256 = LocalCredential(header.credential).sha256()
         except ValueError:
@@ -490,8 +501,16 @@ class Server:
         if not self._host.paired_agent(credential_sha256):
             return refusal
         executor = self._host.executor(credential_sha256)
-        if header.operation in ("start_run", "handle"):
+        if header.operation in ("start_run", "handle", DISCOVER_CLAIM_STATEMENTS):
             self._recover(executor)
+        if header.operation == DISCOVER_CLAIM_STATEMENTS:
+            return discover_claim_statements(
+                body,
+                executor.handle,
+                self._host.control,
+                credential_sha256=credential_sha256,
+                workspace_id=config.workspace_id,
+            )
         if header.operation == "start_run":
             if body:
                 return refusal

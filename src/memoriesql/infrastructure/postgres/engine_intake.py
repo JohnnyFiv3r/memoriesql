@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal, cast
 from uuid import UUID
 
-from psycopg import Connection
+from psycopg import Connection, Error
 from psycopg.errors import (
     DeadlockDetected,
     InsufficientPrivilege,
@@ -18,12 +18,17 @@ from psycopg.types.json import Jsonb
 from memoriesql.application.engine_intake import (
     AcceptEngineRecords,
     BindEngineEventEvidence,
+    EngineClaimSourcePin,
     EngineRecordPage,
     EngineRecordResults,
     EngineVocabulary,
     ReadEngineRecords,
+    ResolveEngineClaimSource,
 )
 from memoriesql.infrastructure.postgres.authorization import PostgresAuthorizationPort
+from memoriesql.infrastructure.postgres.relation_projection import (
+    relation_projection_frame,
+)
 from memoriesql.infrastructure.postgres.transient_retry import run_owned
 
 
@@ -121,3 +126,25 @@ class PostgresEngineIntake:
         if outcome not in ("bound", "already_bound"):
             raise RuntimeError("unexpected engine evidence binding outcome")
         return cast(Literal["bound", "already_bound"], outcome)
+
+    def resolve_claim_source(
+        self, request: ResolveEngineClaimSource
+    ) -> EngineClaimSourcePin | None:
+        """Resolve only for the paired broker inside its own live investigation."""
+        try:
+            command = ResolveEngineClaimSource.model_validate(request)
+            with relation_projection_frame(
+                self._connection,
+                credential_sha256=self._credential_sha256,
+                workspace_id=self._workspace_id,
+                query_access=True,
+            ) as frame:
+                row = frame.execute(
+                    "SELECT memoriesql.resolve_enrolled_engine_claim_source_v1(%s)",
+                    (Jsonb(command.model_dump(mode="json")),),
+                ).fetchone()
+                if row is None or row[0] is None:
+                    return None
+                return EngineClaimSourcePin.model_validate(row[0])
+        except (Error, PermissionError, ValueError):
+            return None

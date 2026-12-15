@@ -35,7 +35,9 @@ from memoriesql.application.engine_intake import (
 from memoriesql.application.evidence_packages import SourceQualification
 from memoriesql.application.investigation_contracts import SourceTextEntry
 from memoriesql.application.logical_unit_materialization import LogicalEventDeclaration
+from memoriesql.application.relation_lifecycle import InspectBeadRelations
 from memoriesql.application.source_enrollment import (
+    ConfigureEnrollmentClaimRead,
     EnrollExactSource,
     RevokeExactSource,
 )
@@ -46,9 +48,16 @@ from memoriesql.infrastructure.postgres.engine_intake import (
     PostgresEngineIntake,
 )
 from memoriesql.infrastructure.postgres.migration_runner import discover_migrations
+from memoriesql.infrastructure.postgres.relation_lifecycle import (
+    PostgresRelationLifecycle,
+)
+from memoriesql.infrastructure.postgres.relation_projection import (
+    relation_projection_frame,
+)
 from memoriesql.infrastructure.postgres.source_enrollment import (
     PostgresSourceEnrollment,
 )
+from memoriesql.infrastructure.results_broker.readers import read_core
 
 if TYPE_CHECKING:
     from tests.runtime import agent_relation_fixtures as relation_agents
@@ -73,6 +82,12 @@ SOURCES = (
     "JOIN memory_v1.source_units u ON u.source_unit_id=ss.source_unit_id "
     "ORDER BY ss.evidence_ref"
 )
+STATEMENT_CANDIDATES = """SELECT s.bead_id, s.bead_version_id, s.statement_id, s.text,
+       ss.evidence_ref, ss.source_unit_id, ss.content_sha256
+FROM memory_v1.statement_sources ss
+JOIN memory_v1.statements s ON s.statement_id = ss.statement_id
+WHERE ss.source_unit_id = $1 AND ss.content_sha256 = $2
+ORDER BY s.statement_id"""
 PROTECTED_KEYS = (
     "evidence_pin",
     "package",
@@ -2308,7 +2323,8 @@ class EngineEventCitationRuntime(unittest.TestCase):
         self.pins: dict[UUID, tuple[UUID, str]] = {}
 
     def event(
-        self, parts: tuple[str, ...], key: str, engine_event: UUID, *, units: int = 1
+        self, parts: tuple[str, ...], key: str, engine_event: UUID, *, units: int = 1,
+        statements: tuple[str, ...] = (),
     ) -> BindEngineEventEvidence:
         """Author one accepted unit as engine event `engine_event` of workspace
         `w1`, and return the request binding `parts` as its chunks in order.
@@ -2339,21 +2355,26 @@ class EngineEventCitationRuntime(unittest.TestCase):
 
         with patch.object(f, "materialization", materialization):
             # None of the raw capture's bytes are the normalized text.
+            texts = statements or (normalized,)
             bead = self.r.normalized_bead(
-                normalized,
+                texts[0],
                 key,
                 raw="Fictional raw capture [" + key + "]",
                 source=self.source,
                 scope=self.scope,
+                retained=normalized,
+                additional_statements=texts[1:],
             )
         accepted = self.db.execute(
             "SELECT st.statement_id, e.evidence_event_id, e.evidence_source_unit_id, "
             "e.evidence_content_hash FROM memoriesql.bead_semantic_statements AS st "
             "JOIN memoriesql.bead_semantic_statement_evidence AS e USING (tenant_id, statement_id) "
-            "WHERE st.bead_id = %s",
+            "WHERE st.bead_id = %s ORDER BY st.statement_id",
             (bead,),
         ).fetchall()
-        ((statement_id, event_id, unit_id, unit_hash),) = accepted
+        self.assertEqual(len(accepted), len(texts))
+        ((event_id, unit_id, unit_hash),) = {row[1:] for row in accepted}
+        statement_id = accepted[0][0]  # A binding needs one accepted statement.
         self.pins[unit_id] = (event_id, unit_hash)
         chunks = []
         byte_offset = char_offset = 0
@@ -2590,6 +2611,174 @@ class EngineEventCitationRuntime(unittest.TestCase):
         replayed = r.send(request, secret=agent)
         self.assertEqual(replayed["outcome"], "unavailable")
         self.assertNotIn("source_text", replayed)
+
+    def test_discovery_delivery_rechecks_other_scope_at_wall_clock(self) -> None:
+        migrate(self.db, expected_current_version=61, target_version=69)
+        event = self.event(self.PARTS, "follow-clock", self.EVENT)
+        self.assertEqual(self.intake.bind_event_evidence(event), "bound")
+        remote_scope, remote_source = relation_agents.explicit_scope(self.db, self.fixture)
+        self.r.normalized_bead(
+            "Another fictional record.", "follow-other-clock",
+            raw="Fictional second raw record.", source=remote_source, scope=remote_scope,
+        )
+        pairing, agent = self.r.pair_agent_over(
+            [self.scope, remote_scope], AGENT, "discovery-dependency-clock"
+        )
+        self.enrollment.configure_claim_read(ConfigureEnrollmentClaimRead(
+            contract_version=1, source_object_id=self.source, pairing_grant_id=pairing,
+            enabled=True, expected_revision=0,
+        ))
+        run = self.r.start(agent)
+        request, result = self.r.query(
+            run, "SELECT s.statement_id FROM memory_v1.statements s WHERE s.text=$1",
+            parameters=[{"position": 1, "type": "text", "value": "No such fictional record."}],
+            secret=agent,
+        )
+        self.assertEqual(result["outcome"], "available", result)
+        self.assertEqual(result["page"]["rows"], [])
+        delivered = {key: result["result"][key] for key in ("result_id", "content_digest")}
+        delivered["step_key"] = request["step_key"]
+        selection = {
+            "contract_version": 1, "run_ref": run["run_ref"],
+            "source_object_id": str(self.source), "engine_workspace": event.engine_workspace,
+            "engine_scope": "acme", "engine_event_id": str(event.engine_event_id),
+            "event_sha256": event.event_sha256, "chunks": [
+                {"chunk_id": str(ch.chunk_id), "content_sha256": ch.chunk_sha256} for ch in event.chunks
+            ],
+        }
+        # Establish a positive result and a guard against claiming a different
+        # step from this run before changing just the nonselected scope lease.
+        resolve = "SELECT memoriesql.resolve_enrolled_engine_claim_source_v1(%s,%s)"
+        with relation_projection_frame(
+            self.db, credential_sha256=agent, workspace_id=self.fixture.workspace, query_access=True
+        ) as frame:
+            positive = frame.execute(resolve, (Jsonb(selection), Jsonb(delivered))).fetchone()
+            assert positive is not None and positive[0] is not None, "original zero-row delivery"
+            self.assertEqual(positive[0]["source_unit_id"], str(event.source_unit_id))
+            self.assertEqual(
+                frame.execute(resolve, (Jsonb(selection), Jsonb(delivered | {"step_key": str(uuid4())}))).fetchone(),
+                (None,),
+            )
+
+        row = self.db.execute(
+            "SELECT ag.grant_id FROM memoriesql.access_grants ag JOIN memoriesql.pairing_grants p "
+            "ON ag.target_principal_id=p.paired_principal_id WHERE p.pairing_grant_id=%s "
+            "AND ag.access_scope_id=%s", (pairing, remote_scope),
+        ).fetchone()
+        assert row is not None
+        with self.db.transaction():
+            self.fixture.begin()
+            ends = self.db.execute(
+                "SELECT clock_timestamp()+interval '2 seconds'"
+            ).fetchone()
+            assert ends is not None
+            expiry = ends[0]
+            self.db.execute(
+                "SELECT memoriesql.revise_access_grant(%s,1,%s,'active',clock_timestamp(),%s,clock_timestamp())",
+                (row[0], ["read"], expiry),
+            )
+        with relation_projection_frame(
+            self.db, credential_sha256=agent, workspace_id=self.fixture.workspace,
+            query_access=True, statement_timeout_ms=10000,
+        ) as frame:
+            # Both checks execute in a statement begun before the lease expiry.
+            # Its materialized wait ends after expiry. The saved-record predicate
+            # sees statement time; the release must also check the current clock.
+            checks = frame.execute(
+                "WITH waited AS MATERIALIZED (SELECT pg_sleep_until(%s)) "
+                "SELECT statement_timestamp()<%s, clock_timestamp()>=%s, "
+                "memoriesql.query_result_access_v1(%s,%s,%s)->'context', "
+                "memoriesql.resolve_enrolled_engine_claim_source_v1(%s), "
+                "memoriesql.resolve_enrolled_engine_claim_source_v1(%s,%s) FROM waited",
+                (expiry + timedelta(milliseconds=25), expiry, expiry, UUID(delivered["result_id"]),
+                 delivered["content_digest"], Jsonb({"kind": "standalone"}),
+                 Jsonb(selection), Jsonb(selection), Jsonb(delivered)),
+            ).fetchone()
+            self.assertEqual(checks, (True, True, {"kind": "standalone"}, positive[0], None))
+
+    def test_source_lookup_preserves_statement_candidates_and_claim_boundary(self) -> None:
+        migrate(self.db, expected_current_version=61, target_version=67)
+        texts = ("The fictional launch moved to Monday.", "The fictional beta gate remains open.")
+        contents = "\n".join(texts)
+        event = self.event((contents,), "candidate-source", self.EVENT, statements=texts)
+        other = self.event(("A different fictional release.",), "candidate-control", uuid4())
+        for binding in (event, other):
+            self.assertEqual(self.intake.bind_event_evidence(binding), "bound")
+
+        # The paired agent obtains its own canonical pins. The privileged
+        # chunk resolver and the fixture's known statement IDs do not participate.
+        r, agent = self.r, self.agent
+        run = r.start(agent)
+        _, sources = r.query(run, SOURCES, secret=agent, page_size=20)
+        self.assertEqual(sources["outcome"], "available", sources)
+        self.assertFalse(sources["page"]["has_more"])
+        pins = {
+            text: (unit, digest)
+            for _, unit, digest, _, text in (row["values"] for row in sources["page"]["rows"])
+        }
+        unit, digest = pins[contents]
+        _, other_digest = pins["A different fictional release."]
+        parameters = [
+            {"position": 1, "type": "source_unit_ref", "value": unit},
+            {"position": 2, "type": "text", "value": digest},
+        ]
+        request, matches = r.query(
+            run, STATEMENT_CANDIDATES, parameters=parameters, secret=agent, page_size=1
+        )
+        self.assertEqual(matches["outcome"], "available", matches)
+        self.assertTrue(matches["page"]["has_more"])
+        continuation = r.reuse(
+            run, matches["result"], cursor=matches["page"]["next_cursor"], page_size=1, secret=agent
+        )
+        self.assertEqual(continuation["outcome"], "available", continuation)
+        self.assertFalse(continuation["page"]["has_more"])
+        rows = [reply["page"]["rows"][0]["values"] for reply in (matches, continuation)]
+        self.assertEqual({row[3] for row in rows}, set(texts))
+        self.assertEqual(len({row[2] for row in rows}), 2)
+        self.assertEqual({(row[5], row[6]) for row in rows}, {(unit, digest)})
+
+        _, crossed = r.query(
+            run, STATEMENT_CANDIDATES, secret=agent,
+            parameters=[parameters[0], parameters[1] | {"value": other_digest}],
+        )
+        self.assertEqual(crossed["outcome"], "available", crossed)
+        self.assertEqual(crossed["page"]["rows"], [])
+        self.assertFalse(crossed["page"]["has_more"])
+
+        # Both accepted statements cite one normalized unit. Its text can be
+        # opened under the delivered source ref; no statement-to-span link is inferred.
+        source_ref = {"kind": "source", "ref": rows[0][4], "unit_ref": unit, "content_sha256": digest}
+        read = {
+            "contract_version": 1, "run_ref": run["run_ref"], "step_key": str(uuid4()),
+            "kind": "read_source_text", "max_bytes": 1024, "cursor": None,
+            "entries": [{"source": source_ref, "start": 0, "end": len(contents)}],
+        }
+        opened = r.send(read, secret=agent)
+        self.assertEqual(opened["outcome"], "available", opened)
+        self.assertEqual([piece["text"] for piece in opened["source_text"]["slices"]], [contents])
+        inspection = PostgresRelationLifecycle(
+            self.db, credential_sha256=agent, workspace_id=self.fixture.workspace
+        ).inspect_relations(InspectBeadRelations(bead_id=UUID(rows[0][0])))
+        self.assertEqual(inspection.outcome, "unavailable")
+        self.assertEqual(inspection.claims, ())
+        broker_reply = json.loads(read_core(
+            "relations", json.dumps({"contract_version": 2, "bead_id": rows[0][0]}).encode(),
+            self.fixture.connection, credential_sha256=agent, workspace_id=self.fixture.workspace,
+        ))
+        self.assertEqual(broker_reply["outcome"], "unavailable", broker_reply)
+        self.assertNotIn("claims", broker_reply)
+
+        self.enrollment.revoke(RevokeExactSource(
+            request_id=uuid4(), source_object_id=self.source, reason="End the fictional read."
+        ))
+        for denied in (
+            r.reuse(run, matches["result"], secret=agent),
+            r.send(read, secret=agent),
+            r.send(request | {"step_key": str(uuid4())}, secret=agent),
+        ):
+            self.assertEqual(denied["outcome"], "unavailable", denied)
+            self.assertNotIn("page", denied)
+            self.assertNotIn("source_text", denied)
 
     def test_spans_that_disagree_with_the_stored_text_are_refused_and_hold_nothing(
         self,

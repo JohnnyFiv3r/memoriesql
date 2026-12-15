@@ -15,8 +15,9 @@ from __future__ import annotations
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import Field, JsonValue
+from pydantic import Field, JsonValue, field_validator
 
+from memoriesql.application.investigation_contracts import Ref, Timestamp
 from memoriesql.application.semantic_task_contracts import FrozenContractModel
 
 ENGINE_SOURCE_SYSTEM = "core-memory"
@@ -152,3 +153,38 @@ class EngineChunkEvidence(EngineChunkSpan):
     event_id: UUID
     source_unit_id: UUID
     content_sha256: EngineDigest
+
+
+class EngineClaimChunkPin(FrozenContractModel):
+    chunk_id: Ref
+    content_sha256: EngineDigest
+
+
+class ResolveEngineClaimSource(FrozenContractModel):
+    """A trusted broker binds the complete, currently opened native event."""
+
+    contract_version: int = Field(strict=True, ge=1, le=1)
+    run_ref: Ref
+    source_object_id: Ref
+    engine_workspace: EngineWorkspace
+    engine_scope: str = Field(min_length=1, max_length=4096, pattern=r"\S")
+    engine_event_id: Ref
+    event_sha256: EngineDigest
+    chunks: tuple[EngineClaimChunkPin, ...] = Field(min_length=1, max_length=256)
+
+    @field_validator("chunks")
+    @classmethod
+    def distinct_chunks(
+        cls, chunks: tuple[EngineClaimChunkPin, ...]
+    ) -> tuple[EngineClaimChunkPin, ...]:
+        if len({chunk.chunk_id for chunk in chunks}) != len(chunks):
+            raise ValueError("distinct chunk identities required")
+        return chunks
+
+
+class EngineClaimSourcePin(FrozenContractModel):
+    """Internal query parameters; neither a result-delivered ref nor a claim."""
+
+    source_unit_id: Ref
+    content_sha256: EngineDigest
+    default_known_at: Timestamp

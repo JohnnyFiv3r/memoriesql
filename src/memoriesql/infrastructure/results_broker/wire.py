@@ -25,8 +25,10 @@ MAX_FRAME_BYTES = 1024 * 1024
 MAX_HEADER_BYTES = 4096
 MIN_CREDENTIAL_CHARACTERS = 32
 MAX_CREDENTIAL_CHARACTERS = 512
-READ_OPERATIONS = ("inspect", "source", "relations")
-OPERATIONS = ("start_run", "handle", *READ_OPERATIONS)
+READ_OPERATIONS = ("inspect", "source", "relations", "claim_candidates")
+# Discovery needs a separate host secret as well as ordinary pairing.
+DISCOVER_CLAIM_STATEMENTS = "discover_claim_statements"
+OPERATIONS = ("start_run", "handle", DISCOVER_CLAIM_STATEMENTS, *READ_OPERATIONS)
 
 # The executor's own canonical unavailable reply: no path, cause or detail.
 UNAVAILABLE_REPLY = result_json_bytes(
@@ -49,6 +51,16 @@ READ_UNAVAILABLE_REPLY = read_reply(
     {"outcome": "unavailable", "reason": "resource_unavailable"}
 )
 READ_FAILED_REPLY = read_reply({"outcome": "failed", "reason": "core_read_failed"})
+
+CLAIM_READ_UNAVAILABLE = result_json_bytes(
+    {"contract_version": 1, "outcome": "unavailable"}
+)
+
+
+def unavailable_reply(operation: str | None) -> bytes:
+    if operation in ("claim_candidates", DISCOVER_CLAIM_STATEMENTS):
+        return CLAIM_READ_UNAVAILABLE
+    return READ_UNAVAILABLE_REPLY if operation in READ_OPERATIONS else UNAVAILABLE_REPLY
 
 
 class FrameError(Exception):

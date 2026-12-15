@@ -25,9 +25,15 @@ Desktop and never loads private Python modules or arbitrary plugins. `contracts`
 | `capabilities` | Lists the static core command set and names unavailable product capabilities. |
 | `inspect <bead-id>` | Uses the installed authorized stored-bead inspection; pending/thin/failed authorship remains distinct from accepted meaning. |
 | `source <bead-id> --selection-file selection.json` | Reads one exact selection through the installed source-evidence reader. The file contains a `StoredEvidenceSelection`, including package and inventory pins. No source is inferred from a bead ID alone. |
+| `relationship-review inspect <bead-id> [--known-at timestamp]` | Shows the owner evidence, support status, history and current revision for relationships. |
+| `relationship-review record <bead-id> --request-file decision.json --confirm` | Disputes, confirms or permanently retracts a previously accepted assessment. |
+| `claims inspect <bead-id> [--known-at timestamp]` | Reads accepted claims, alternatives and their history as the local owner. |
+| `claims record <bead-id> [--related-bead-id ID] --request-file review.json --confirm` | Appends an explicitly reviewed, evidence-backed owner judgment. |
 | `relations <bead-id> [--known-at timestamp]` | Uses the installed authored/assessed relation reader. `known-at` requires an explicit UTC offset. |
 | `sources enroll --request-file request.json` | Enrolls one exact, explicitly confirmed provider-neutral source through the installed authority adapter. |
 | `sources grant --request-file request.json` | Grants bounded read/write permission for one enrolled source to a specified principal, subject to current authority and the existing membership/pairing checks. |
+| `sources claim-read --request-file request.json` | Reads or changes the owner's claim-read setting for one source enrollment and one agent pairing. |
+| `claim-candidates --request-file citation.json` | Follows a delivered statement and source unit to its accepted claims and recorded revisions through the paired broker. |
 | `sources revoke --request-file request.json` | Terminally revokes one exact source with an actor-attributed reason and receipt. |
 | `init --request-file request.json --secret-file PATH` | Operator-only, once per database: creates the single personal-local owner, workspace and an expiring owner credential through the existing bootstrap. Its secret is written once to a newly created owner-only file and never printed. |
 | `clients pair --request-file request.json --secret-file PATH` | Pairs one local agent client with explicit capabilities, owned scopes and expiry. Its new secret is written once to a newly created owner-only file and never printed. |
@@ -385,6 +391,22 @@ raw bytes or clause-level citations. The exact source readers `inspect`,
 authority that the paired-agent role cannot hold. `capabilities --json` reports
 this as `paired_agent_reads`, along with the host protocol version.
 
+To allow claim reads, the owner submits `contract_version: 1`, the enrolled
+`source_object_id` and the exact `pairing_grant_id` to `sources claim-read`.
+With these three fields the command reads the current setting. A new pair
+starts disabled at revision 0. Include `enabled` and the returned
+`expected_revision` to change it. The returned revision is the input for
+the next change, including disabling access.
+
+The agent sends `claim-candidates` the contract version, the enrolled source
+object, its own `run_ref`, the original `origin` (pinned result and access
+context), and the `statement_id` and `source` evidence from its delivered
+row. The source evidence includes its evidence reference, unit reference and
+exact content digest. The reply lists each accepted claim separately, its
+state and support, and recorded revisions with the related claim and evidence
+pins. Each call checks the current pairing, opt-in, result and dependencies.
+An inaccessible dependency withholds the entire reply.
+
 The host's operator runs `broker provision` once to create both host logins with
 generated secrets and the private configuration. It reads the database
 administrator URL without echo and has no flag for it; `--control-role` and
@@ -403,3 +425,133 @@ import. Provider-specific source connection and capture remain Desktop-owned;
 PR-05 query/results/checkpoints and qualified recall transport retain
 their release and qualification gates. No placeholder operation is reported as
 successful.
+
+## Review an accepted claim
+
+Run these commands in a trusted owner terminal. Use the workspace's
+`MEMORIESQL_LOCAL_CREDENTIAL`, `MEMORIESQL_WORKSPACE_ID` and application
+login in `MEMORIESQL_DATABASE_URL`. Both commands refuse a configured
+`MEMORIESQL_RESULTS_SOCKET`. Never give the owner credential to an agent.
+
+1. For each accepted bead, run `memoriesql claims inspect BEAD --json`.
+   Read the claim, competing branches, history and supporting statements.
+   With `--known-at`, use a timestamp with UTC offset to see what was recorded
+   then. Access is always checked now. Private schema 71 uses the same
+   protected owner claim history for inspection and changes. It reports the
+   claims, their supporting statements, their event history and any claim
+   decisions authored by this bead. Use `relationship-review inspect` for
+   relationship support, historical roots and gaps. A current claim can be
+   a copy. It does not establish independent corroboration. An unavailable
+   or over-budget read establishes nothing about the absence of a claim.
+2. Run `memoriesql inspect BEAD --json` on both beads. Match the claim's
+   statement ID to `bead.meaning.statements`. Copy an exact evidence unit
+   from that statement, using its `content_sha256` as `content_hash`.
+   Include at least one supporting statement per claim, one unit per
+   statement, up to eight statements. Keep the reviewed file private.
+3. Set `expected_last_event_id` to the last event in the target claim's
+   `events` whose `target_id` equals that claim ID. Use explicit `null` when
+   there is none. Incoming disputes do not set this revision.
+
+For example, replace the placeholders in this first change with actual
+values from the two inspections. Use a new unique key for each judgment.
+
+```json
+{
+  "idempotency_key": "<unique review key>",
+  "claim_id": "<earlier claim UUID>",
+  "expected_last_event_id": null,
+  "action": "supersede",
+  "related_claim_id": "<replacement claim UUID>",
+  "reason": "The owner confirmed the revised audience.",
+  "evidence": [
+    {"statement_id": "<earlier statement UUID>", "source_unit_id": "<unit UUID>", "content_hash": "<digest>"},
+    {"statement_id": "<replacement statement UUID>", "source_unit_id": "<unit UUID>", "content_hash": "<digest>"}
+  ]
+}
+```
+
+```sh
+memoriesql claims record "$EARLIER_BEAD" --related-bead-id "$REPLACEMENT_BEAD" \
+  --request-file review.json --confirm --json
+memoriesql claims inspect "$EARLIER_BEAD" --json
+```
+
+`supersede`, `dispute` and `resolve_dispute` require both claims and both
+bead arguments. `reaffirm` and `retract` target one claim. Omit the related
+claim and bead for these actions. **Retraction permanently withdraws the
+target claim everywhere.** To withdraw a mistaken replacement, review and
+retract that replacement with its own evidence, revision and fresh key.
+Other replacements and disputes remain in force. Inspect the earlier bead
+again to see its derived state. No action erases the original history.
+
+Keep the receipt and original file. If the reply is lost or reports
+`claim_review_outcome_unknown`, retry only the identical command and file.
+A confirmed duplicate returns the original event ID with `replayed: true`.
+A changed request with the same key conflicts. On a revision conflict,
+inspect again before deciding whether to make a new judgment.
+
+## Review an assessed relationship
+
+Use the direct local human credential and workspace with `source.raw.read`
+and `memory.maintain`. A paired agent or a client using the result broker
+cannot use this command. Each read and decision requires current access to
+the supporting evidence, including verified live status for linked engine events.
+
+1. Run `memoriesql relationship-review inspect "$BEAD" --json`. Review the
+   source and target statements, judgment, rationale, evidence, prior events
+   and `support_reason`. Only an assessed relationship with
+   `acceptance: "accepted"` on the selected source or target can be changed.
+   An authored relationship and an unaccepted proposal cannot be promoted here.
+2. Copy its `relation_id` and `head_token` into the request. Choose at least
+   one exact evidence item per endpoint. Match `source_statements` and
+   `target_statements` by statement ID against the relationship's `evidence`.
+   Use an original item wherever present. For an endpoint the assessment
+   did not cite, run `memoriesql inspect ENDPOINT_BEAD --json` and copy a
+   unit from that exact statement in `bead.meaning.statements`. If the
+   assessment cites any `basis_statements`, also include an original
+   evidence item for that basis. Copy `content_sha256` as `content_hash`.
+   Use no more than eight pins. Keep the private file within 8,192 bytes. The existing
+   event command expects schema contract 30, even on a newer store.
+3. Choose `dispute` to reject the link reversibly. A disputed link remains in
+   the history and loses support eligibility. To override a dispute, inspect
+   again and submit `confirm` with the new head token, a new key and the
+   reason for restoring support. A pending correction requires reassessment.
+   **The separate `retract` action permanently withdraws the relationship.**
+   None of these decisions changes the underlying statements or their claims.
+   On schema 71 the owner can still use `claims inspect` and `claims record`
+   when a link is disputed or retracted, subject to full evidence access.
+   The legacy mixed claim-and-relationship reader remains restricted.
+
+Replace each placeholder with the reviewed value.
+
+```json
+{
+  "contract_version": 1,
+  "expected_schema_version": 30,
+  "idempotency_key": "<unique decision key>",
+  "relation_id": "<assessment UUID>",
+  "expected_head_token": "<inspected head token>",
+  "action": "dispute",
+  "reason": "The sources do not establish which document was copied.",
+  "effective_at": null,
+  "evidence": [
+    {"statement_id": "<source statement UUID>", "source_unit_id": "<unit UUID>", "content_hash": "<digest>"},
+    {"statement_id": "<target statement UUID>", "source_unit_id": "<unit UUID>", "content_hash": "<digest>"}
+  ]
+}
+```
+
+```sh
+memoriesql relationship-review record "$BEAD" --request-file decision.json --confirm --json
+memoriesql relationship-review inspect "$BEAD" --json
+```
+
+The `--confirm` flag authorizes the action specified in the file. Save the
+receipt and original request. On a lost reply or
+`relationship_review_outcome_unknown`, use only the identical request and
+key to recover the original receipt. A replayed receipt describes the original
+decision. Inspect again for current state. A changed request under the same key
+returns `idempotency_conflict`. A new decision on a stale revision returns
+`head_conflict`. Reinspect before deciding how to proceed. To check recorded
+history, supply `--known-at` with an explicit UTC offset on inspection. A
+historical cutoff cannot restore access that has been revoked.

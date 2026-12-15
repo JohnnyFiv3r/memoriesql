@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, Field, StrictBool, model_validator
 
 from memoriesql.application.semantic_task_contracts import FrozenContractModel
 
@@ -82,3 +82,33 @@ class ExactSourceRevocation(FrozenContractModel):
     source_object_id: UUID
     replayed: bool
     recorded_at: AwareDatetime
+
+
+class ConfigureEnrollmentClaimRead(FrozenContractModel):
+    """Read this pairing's owner setting, or compare and set it at an exact revision."""
+
+    contract_version: int = Field(strict=True, ge=1, le=1)
+    source_object_id: UUID
+    pairing_grant_id: UUID
+    enabled: StrictBool | None = None
+    expected_revision: int | None = Field(default=None, strict=True, ge=0, le=2**63 - 1)
+
+    @model_validator(mode="after")
+    def require_complete_change(self) -> ConfigureEnrollmentClaimRead:
+        change_fields = self.model_fields_set & {"enabled", "expected_revision"}
+        if change_fields and (self.enabled is None or self.expected_revision is None):
+            raise ValueError("a change requires both enabled and expected_revision")
+        return self
+
+
+class EnrollmentClaimReadConfiguration(FrozenContractModel):
+    contract_version: int = Field(strict=True, ge=1, le=1)
+    outcome: Literal["configured"]
+    enabled: StrictBool
+    revision: int = Field(strict=True, ge=0, le=2**63 - 1)
+
+    @model_validator(mode="after")
+    def initial_setting_is_disabled(self) -> EnrollmentClaimReadConfiguration:
+        if self.revision == 0 and self.enabled:
+            raise ValueError("an unconfigured enrollment is disabled")
+        return self

@@ -21,7 +21,18 @@ from memoriesql.application.authored_relations import (
     RelationTypePin,
     SourceClock,
 )
-from memoriesql.application.semantic_task_contracts import FrozenContractModel
+from memoriesql.application.engine_intake import ResolveEngineClaimSource
+from memoriesql.application.investigation_contracts import (
+    Hash,
+    Ref,
+    ResultAccess,
+    SourceEvidence,
+    Timestamp,
+)
+from memoriesql.application.semantic_task_contracts import (
+    FrozenContractModel,
+    canonical_sha256,
+)
 
 ClaimAction = Literal["reaffirm", "supersede", "retract", "dispute", "resolve_dispute"]
 RelationAction = Literal["confirm", "dispute", "retract", "supersede"]
@@ -44,6 +55,94 @@ class LifecycleEvidence(FrozenContractModel):
     content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+CLAIM_CANDIDATES_MAX_BYTES = 65_536
+
+
+class ReadClaimCandidates(FrozenContractModel):
+    """One previously delivered statement and exact source in the agent's run."""
+
+    contract_version: int = Field(strict=True, ge=1, le=1)
+    source_object_id: Ref
+    run_ref: Ref
+    origin: ResultAccess
+    source: SourceEvidence
+    statement_id: Ref
+
+
+class DiscoverClaimStatements(ResolveEngineClaimSource):
+    """A trusted Desktop follow of a complete, freshly reopened Rust event."""
+
+    step_key: Ref
+
+    def request_sha256(self) -> str:
+        return canonical_sha256(self.model_dump(mode="json"))
+
+
+class DiscoveredClaimStatement(FrozenContractModel):
+    text: str
+    anchor: ReadClaimCandidates
+
+
+class DiscoveredClaimStatements(FrozenContractModel):
+    contract_version: int = Field(strict=True, ge=1, le=1)
+    outcome: Literal["available"]
+    request_sha256: Hash
+    statements: tuple[DiscoveredClaimStatement, ...] = Field(max_length=16)
+
+    def matches_request(self, request: DiscoverClaimStatements) -> bool:
+        return self.request_sha256 == request.request_sha256() and all(
+            row.anchor.source_object_id == request.source_object_id
+            and row.anchor.run_ref == request.run_ref
+            for row in self.statements
+        )
+
+
+class ClaimSupportPin(FrozenContractModel):
+    statement_id: Ref
+    source_unit_id: Ref
+    content_sha256: Hash
+
+
+class ClaimCandidateRevision(FrozenContractModel):
+    action: ClaimAction
+    direction: Literal["outgoing", "incoming"]
+    recorded_at: Timestamp
+    related_claim_id: Ref | None
+    related_support: tuple[ClaimSupportPin, ...] = Field(max_length=64)
+    evidence: tuple[ClaimSupportPin, ...] = Field(max_length=64)
+
+
+class SupportedClaimCandidate(FrozenContractModel):
+    claim_id: Ref
+    subject: str
+    slot: str
+    value: str
+    applicability: str | None
+    state: DerivedClaimState
+    support: tuple[ClaimSupportPin, ...] = Field(min_length=1, max_length=64)
+    revisions: tuple[ClaimCandidateRevision, ...] = Field(max_length=64)
+
+
+class AvailableClaimCandidates(FrozenContractModel):
+    contract_version: int = Field(strict=True, ge=1, le=1)
+    outcome: Literal["available"]
+    known_at: Timestamp
+    candidates: tuple[SupportedClaimCandidate, ...] = Field(max_length=16)
+
+    def matches_source(self, request: ReadClaimCandidates) -> bool:
+        expected = ClaimSupportPin(
+            statement_id=request.statement_id,
+            source_unit_id=request.source.unit_ref,
+            content_sha256=request.source.content_sha256,
+        )
+        return all(expected in candidate.support for candidate in self.candidates)
+
+
+class ClaimCandidatesUnavailable(FrozenContractModel):
+    contract_version: int = Field(strict=True, ge=1, le=1)
+    outcome: Literal["unavailable"]
+
+
 class RecordClaimEvent(FrozenContractModel):
     contract_version: Literal[1] = 1
     expected_schema_version: Literal[27] = 27
@@ -64,7 +163,9 @@ class RecordClaimEvent(FrozenContractModel):
         _nonblank(self.reason, "lifecycle reason")
         needs_related = self.action in ("supersede", "dispute", "resolve_dispute")
         if needs_related != (self.related_claim_id is not None):
-            raise ValueError(f"{self.action} requires exactly the related claim it names")
+            raise ValueError(
+                f"{self.action} requires exactly the related claim it names"
+            )
         if self.related_claim_id == self.claim_id:
             raise ValueError("a claim cannot relate to itself")
         if len({e.statement_id for e in self.evidence}) != len(self.evidence):
@@ -132,7 +233,9 @@ class ProposeRelationType(FrozenContractModel):
     forward_reading: str = Field(min_length=1, max_length=128)
     inverse_reading: str = Field(min_length=1, max_length=128)
     symmetric: bool
-    evidence_expectation: str | None = Field(default=None, min_length=1, max_length=2048)
+    evidence_expectation: str | None = Field(
+        default=None, min_length=1, max_length=2048
+    )
     example: str | None = Field(default=None, min_length=1, max_length=2048)
     counterexample: str | None = Field(default=None, min_length=1, max_length=2048)
     cycle_policy: CyclePolicy
@@ -142,8 +245,15 @@ class ProposeRelationType(FrozenContractModel):
     @model_validator(mode="after")
     def shape(self) -> ProposeRelationType:
         for field in (
-            "label", "definition", "endpoint_rule", "forward_reading", "inverse_reading",
-            "evidence_expectation", "example", "counterexample", "reason",
+            "label",
+            "definition",
+            "endpoint_rule",
+            "forward_reading",
+            "inverse_reading",
+            "evidence_expectation",
+            "example",
+            "counterexample",
+            "reason",
         ):
             _nonblank(getattr(self, field), field)
         return self
@@ -298,6 +408,38 @@ class InspectedAuthoredClaimEvent(FrozenContractModel):
     reason: str
 
 
+class OwnerClaimHistory(FrozenContractModel):
+    """Direct owner history. Graph support and independent roots are separate."""
+
+    contract_version: Literal[1] = 1
+    outcome: Literal["available", "unavailable", "budget_exhausted"]
+    bead_id: UUID | None = None
+    known_at: datetime | None = None
+    claims: tuple[InspectedClaim, ...] = Field(default=(), max_length=16)
+    authored_claim_events: tuple[InspectedAuthoredClaimEvent, ...] = ()
+
+    @model_validator(mode="after")
+    def outcome_shape(self) -> OwnerClaimHistory:
+        if self.outcome == "available":
+            if (
+                self.bead_id is None
+                or self.known_at is None
+                or self.known_at.utcoffset() is None
+            ):
+                raise ValueError("available history requires a bead and a cutoff")
+            if any(
+                c.bead_id != self.bead_id
+                or c.recorded_at > self.known_at
+                or len(c.events) > 64
+                or any(e.recorded_at > self.known_at for e in c.events)
+                for c in self.claims
+            ):
+                raise ValueError("claim outside its inspection")
+        elif self.bead_id or self.known_at or self.claims or self.authored_claim_events:
+            raise ValueError("unavailable history discloses nothing")
+        return self
+
+
 class BeadRelationsInspection(FrozenContractModel):
     contract_version: Literal[1] = 1
     outcome: Literal["available", "unavailable", "budget_exhausted"]
@@ -315,7 +457,9 @@ class BeadRelationsInspection(FrozenContractModel):
         if (self.outcome == "available") != (self.bead_id is not None):
             raise ValueError("only an available inspection names its bead")
         if self.outcome != "available" and (
-            self.claims or self.relations or self.candidate_assessments
+            self.claims
+            or self.relations
+            or self.candidate_assessments
             or self.authored_claim_events
         ):
             raise ValueError("an unavailable inspection discloses nothing")
@@ -324,11 +468,15 @@ class BeadRelationsInspection(FrozenContractModel):
 
 class RelationLifecycle(Protocol):
     def record_claim_event(self, command: RecordClaimEvent) -> ClaimEventReceipt: ...
-    def record_relation_event(self, command: RecordRelationEvent) -> RelationEventReceipt: ...
+    def record_relation_event(
+        self, command: RecordRelationEvent
+    ) -> RelationEventReceipt: ...
     def propose_relation_type(
         self, command: ProposeRelationType
     ) -> RelationTypeProposalReceipt: ...
     def decide_relation_type(
         self, command: DecideRelationType
     ) -> RelationTypeDecisionReceipt: ...
-    def inspect_relations(self, request: InspectBeadRelations) -> BeadRelationsInspection: ...
+    def inspect_relations(
+        self, request: InspectBeadRelations
+    ) -> BeadRelationsInspection: ...

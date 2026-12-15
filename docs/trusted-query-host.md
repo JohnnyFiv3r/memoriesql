@@ -9,6 +9,25 @@ amended `memoriesql.core-cli.v1` record. No release is claimed. Agent query
 access through a host is available only on an installation whose isolation has
 been qualified as described below; until then it stays unavailable.
 
+## Optional Desktop citation bridge
+
+To allow one trusted Desktop Ask host to follow Rust evidence, configure
+`claim_bridge_sha256` in this broker's private configuration and restart the
+broker. This field holds the SHA-256 of a random 32-byte secret encoded as
+64 lowercase hexadecimal characters. Hash the ASCII characters without a
+trailing newline. Give the matching secret only to the enrolled Desktop
+host in `MEMORIESQL_ASK_CLAIM_BRIDGE_SECRET`. Provision and confine it
+alongside the host's existing protected credentials. Removing this optional
+configuration disables bridge discovery on restart.
+
+Each discovery also presents the agent's ordinary paired credential and
+requires the owner's current per-enrollment claim-read setting. The
+ordinary socket read operations cannot turn a caller-supplied native tuple
+into a canonical citation. Withdrawing the opt-in closes future discovery
+for that enrollment and pairing without a restart. The
+[intake contract](engine-intake.md#following-a-bound-rust-search-result)
+describes the complete event proof and delivered canonical result.
+
 ## Why it exists
 
 `memoriesql.agent-sql-results.v1` §2 requires one trusted executor that owns
@@ -27,7 +46,7 @@ workspace id, its own expiring paired secret and a state directory.
 ## What it does and does not do
 
 - **Serves:** `start_run`, `handle` (the contract's `query` and `reuse_result`
-  request bytes), and the existing `inspect`, `source` and `relations` readers.
+  request bytes), the citation-bound `claim_candidates` read, and the existing `inspect`, `source` and `relations` readers.
   Request and reply bytes pass through unchanged; the host adds no semantics.
 - **Admits only:** connections whose kernel-reported peer uid is the configured
   client uid, and requests that present a current paired `agent` principal of the

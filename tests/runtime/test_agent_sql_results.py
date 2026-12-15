@@ -255,6 +255,7 @@ class AgentSqlResults(unittest.TestCase):
         source: UUID | None = None,
         scope: UUID | None = None,
         retained: str | None = None,
+        additional_statements: tuple[str, ...] = (),
     ) -> UUID:
         """A bead authored from a producer-normalized package over raw bytes.
 
@@ -277,7 +278,7 @@ class AgentSqlResults(unittest.TestCase):
 
         normalized.__module__ = original.__module__
         with self.in_scope(scope), patch.object(self.fixture, "part", normalized):
-            bead: UUID = self.fixture.bead(text, key=key, source=source)
+            bead: UUID = self.fixture.bead(text, *additional_statements, key=key, source=source)
         return bead
 
     def newer_representation(
@@ -5034,8 +5035,8 @@ class AgentSqlResults(unittest.TestCase):
             )
             self.db.execute(
                 "UPDATE memoriesql.query_result_creations "
-                "SET created_at=created_at-interval '31 days', "
-                "expires_at=expires_at-interval '31 days' WHERE result_id=%s",
+                "SET created_at=created_at-interval '744 hours', "
+                "expires_at=expires_at-interval '744 hours' WHERE result_id=%s",
                 (result_id,),
             )
             self.db.execute(

@@ -313,6 +313,57 @@ the citation. Correction application is described in
 Per-event engine erasure is not in any slice yet. Schema 61 stores immutable
 bindings.
 
+### Finding accepted statements that cite a source
+
+In a canonical investigation run, take the `source_unit_id` and
+`content_sha256` delivered by `memory_v1.statement_sources`. Bind them as
+`$1` of type `source_unit_ref` and `$2` of type `text` in this `query` step.
+Use the run's historical frame to include accepted predecessors. The caller
+still needs current permission to read each dependency.
+
+```sql
+SELECT s.bead_id, s.bead_version_id, s.statement_id, s.text,
+       ss.evidence_ref, ss.source_unit_id, ss.content_sha256
+FROM memory_v1.statement_sources ss
+JOIN memory_v1.statements s ON s.statement_id = ss.statement_id
+WHERE ss.source_unit_id = $1 AND ss.content_sha256 = $2
+ORDER BY s.statement_id
+```
+
+Each row identifies one accepted statement supported by the pinned unit.
+Request a bounded page and follow the result's `next_cursor` with
+`reuse_result` while `has_more` is true. Several statements may cite the
+same unit. Inspect their wording and open the normalized source using the
+returned `evidence_ref`, unit and digest in the same run's `read_source_text`.
+The unit supports no inference about the particular substring a statement uses.
+A completed zero-row result establishes only that the authorized query found
+no statement with that unit and digest in the selected frame. If the source
+is revoked, its saved page and exact source read become unavailable.
+
+### Following a bound Rust search result
+
+In schema 69 a trusted Desktop Ask host can follow a retained Rust row into a
+paired canonical investigation. The host reopens the exact authorized Rust
+evidence, supplies its enrolled workspace and scope, and passes the native
+event ID, full UTF-8 hash and all ordered chunk IDs and hashes. The broker
+checks its private host credential as well as the agent pairing. It uses the
+owner's claim-read opt-in for this exact canonical source and pairing.
+
+The canonical reader compares the complete event to its immutable intake
+binding and obtains the stored source unit and its **canonical** inventory
+digest. The normalized Rust text hash can differ from this digest. The broker
+runs the statement query in the agent's own investigation at its historical
+frame and returns statement text with the actual delivered result, access
+context and source evidence. The operation withholds the response if the
+complete set exceeds 16 statements or 65,536 bytes.
+
+A partial event, equal text from an unbound event, or a revoked enrollment
+cannot identify an available citation. The bridge requires a pre-existing
+binding from trusted intake. The ordinary agent read interface has no
+native-tuple resolver. See the [trusted host guide](trusted-query-host.md)
+for configuration and the [CLI reference](cli.md) for the separate
+evidence-bound claim read.
+
 ## Applying a correction to a claim
 
 A committed correction edge between two chunks can become one governed event
@@ -380,3 +431,115 @@ worker credential refused as a writer, a dispute and a withdrawal, a stale
 compared head, a superseded claim whose superseder was withdrawn on revoked
 evidence (`test_superseded_claim_withholds_state_when_its_superseder_withdrawal_is_withheld`),
 and both rechecks.
+
+Schema 68 adds an owner opt-in per source enrollment and agent pairing. From a
+canonical query row carrying the statement and its exact source evidence, the
+paired agent can follow accepted claims and their recorded revisions. A Rust
+bead or chunk ID alone cannot identify a delivered canonical row. See the
+[CLI reference](cli.md) for enrollment, reading and revocation.
+
+## Complete text events in the private capture build
+
+The schema-69 candidate exposes `PostgresEngineCapture` from
+`memoriesql.infrastructure.postgres.engine_capture`. This development path
+requires the matching Core wheel and a trusted engine producer. The installed
+version label alone cannot establish that the interface is present.
+
+1. Bind an idle dedicated connection to the current operator credential
+   digest, a `KernelCaptureBinding` for the enrolled engine scope, the
+   approved producer policy, engine workspace and exact scope. Keep these
+   out of user and model request data. The upstream producer must verify the
+   actual live event with the restricted engine reader.
+2. Call `submit` with the immutable event ID, complete normalized UTF-8
+   text, digest, ordered native chunk spans and occurrence time. Spans must
+   partition characters and bytes exactly. Evidence transport pages have
+   separate boundaries. Keep the event, bead, source-unit and task IDs
+   together. Lost acknowledgement recovery presents the identical event.
+3. A separate authorized scheduler calls `activate_pending` with those IDs,
+   a dispatch policy and the approved vocabulary. Only the existing worker
+   may apply validated output. Source delivery grants no provider access.
+   `inspect_pending` verifies the package and the four IDs before reporting
+   state. Never treat a policy pause as a terminal failure.
+4. After acceptance, recover the same verified event and call
+   `bind_accepted` with all three expected Core IDs. A supported statement
+   must actually cite the source unit. A caller cannot supply a statement
+   ID or infer a binding from matching text. Recheck live engine access
+   separately on disclosure. The canonical broker also requires current
+   enrollment, principal, run and evidence authority.
+
+The socket-host suite includes `query_host_engine_capture`,
+`query_host_engine_capture_correction`, `query_host_engine_capture_assessment`,
+`query_host_owner_claim_review` and `query_host_paired_claim_read`. The owner
+review case runs the [installed CLI](cli.md#review-an-accepted-claim) in fresh
+processes under a non-inheriting login. These cases exercise the normal
+transaction and worker paths with fictional inputs and controlled model
+outputs. They do not establish model accuracy or authorize rollout.
+
+## Private schema 70 and live evidence
+
+Stop serving during the upgrade. A canonical grant alone can no longer
+release a captured engine event whose deletion status is unknown. The
+migration does not configure a second database, grant an enrollment,
+or authorize new disclosure. The matching Desktop operator guide is
+`docs/delivery/native-claim-guard.md`. Its two explicit steps create a
+live projection for one authorized local enrollment. With no projection,
+the protected paths withhold these events by design.
+
+The capture identity starts with `core-memory.v2:` before the first
+citation exists. For each current read, the migration owner must be able
+to see exactly one matching live event under the enrolled source, scope
+and workspace. Check complete normalized UTF-8 text against the native
+digest, and require agreement with the immutable binding when present.
+No stored positive status or last successful lookup is sufficient.
+
+This condition follows the evidence of a claim or decision at the
+requested cutoff, including related statements. It also applies to
+copied range and package reads. A reply representing a complete history
+cannot silently drop an inaccessible transition or restore an earlier
+claim as current. Request separately supported records independently.
+Owners can inspect assessed edges with `relations` and use
+[`relationship-review`](cli.md#review-an-assessed-relationship) for their
+evidence, support status and decisions. The original mixed inspection
+contract continues to withhold an assessment it cannot represent.
+
+Worker reads check the packages selected for use. Existing usage
+obligations survive authorization loss. Advancing a capture receipt,
+appending a correction and granting access to the raw engine are all
+separate actions. An agent following an Ask result still needs current
+Rust access. A previously delivered canonical anchor has separate
+pairing and source checks plus the live evidence requirement.
+
+The local proof runs inside the read transaction. Access can change
+after the transaction ends. The guard neither recalls bytes already
+disclosed nor physically removes canonical copies. Legacy import-only
+records without this binding, original connector files, backup custody,
+and deletion-safe restore need separate treatment.
+
+
+## Private schema 71 and owner claim history
+
+Upgrade the private registered stream before using this build's owner
+`claims inspect` or `claims record` commands. Both require the local human
+credential, raw source access, maintenance authority and the protected read
+snapshot. The migration grants only execution of two owner commands to
+the existing application role. It adds no table access or pairing permission.
+
+The claim read checks the actual evidence, supersession neighbors, derivation
+dependencies, related claim changes and withdrawal evidence at the chosen
+cutoff. Current permissions and the live-source checks from schema 70 still
+apply to historical reads. A cutoff before a derivation was recognized still
+requires access to the source identified later. If a copied briefing loses
+its source, its claim is withheld. The original plan's claim stays available when
+only the briefing is inaccessible. The same rule applies to unrelated
+assessment candidates. An unresolved derivation gap never becomes a claim
+of independent support.
+
+The owner command rechecks both claim families after the ordinary claim
+writer takes its authority lock. This also applies to replay. If a required
+source disappeared after inspection, the transaction rolls back without
+leaving a new event or receipt. This checks current database evidence
+inside the write. A later external deletion can still occur.
+
+`relationship-review inspect` remains the authority for the graph. The legacy
+mixed inspection still refuses an assessed edge. Paired Ask retains its own
+delivered citation, enrollment opt-in and evidence checks.

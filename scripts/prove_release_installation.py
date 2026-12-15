@@ -61,7 +61,7 @@ def main() -> None:
             Path(str(installed.locate_file(p))).resolve() for p in installed.files or ()
         }
         migrations = discover_migrations()
-        assert len(migrations) == 67
+        assert len(migrations) == 71
         for migration in migrations:
             assert Path(str(migration.path)).resolve() in owned
             assert (
@@ -115,7 +115,9 @@ def main() -> None:
             == 23
         )
         assert (
-            ActivateRepairableCompleteInput.model_fields["expected_schema_version"].default
+            ActivateRepairableCompleteInput.model_fields[
+                "expected_schema_version"
+            ].default
             == 58
         )
         assert (

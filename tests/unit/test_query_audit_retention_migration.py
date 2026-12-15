@@ -237,8 +237,9 @@ class QueryAuditRetentionMigration(unittest.TestCase):
         self.assertEqual([part.strip() for part in key.group(1).split(",")], expected)
 
     def test_no_reader_depends_on_duplicate_rows_or_query_request_ids(self) -> None:
-        # C1 reader check. Kernel definitions aside, only 0013/0014 row-security
+        # C1 reader check. Kernel definitions aside, only 0013/0014 and their 0070 replacements as row-security
         # policies read the table, through EXISTS on a caller-set request id.
+        live = "0070_live_engine_dependencies.sql"
         readers: dict[str, int] = {}
         for path in sorted(MIGRATIONS.glob("*.sql")):
             count = path.read_text().count(AUDIT)
@@ -251,6 +252,7 @@ class QueryAuditRetentionMigration(unittest.TestCase):
                 "0006_force_resource_authorization.sql",
                 "0013_durable_source_range_capture.sql",
                 "0014_transcript_span_fold.sql",
+                live,
                 MIGRATION.name,
             },
         )
@@ -268,6 +270,17 @@ class QueryAuditRetentionMigration(unittest.TestCase):
                 re.DOTALL,
             )
             self.assertEqual(joins, ["EXISTS"] * text.count(AUDIT), name)
+        # The live range guard reads one existing source audit via EXISTS
+        # and the same caller request keys. No new query dependency.
+        guard = compact((MIGRATIONS / live).read_text())
+        self.assertEqual(guard.count(AUDIT), 1)
+        self.assertIn(
+            "EXISTS ( SELECT 1 FROM memoriesql.authorization_audit_events au ", guard
+        )
+        self.assertIn(
+            "au.request_id::text=audit_request AND au.resource_kind='source'", guard
+        )
+        self.assertIn("au.recorded_at>=transaction_timestamp()", guard)
         # Every query-path writer passes a fresh per-call request id that nothing
         # reads; only 0013/0014 pass a caller's request id, outside query work.
         calls: dict[str, list[str]] = {}
@@ -284,13 +297,18 @@ class QueryAuditRetentionMigration(unittest.TestCase):
         self.assertEqual(
             calls.pop("0016_complete_input_evidence_packages.sql"), ["uuidv7()"] * 2
         )
+        self.assertEqual(calls.pop(live), ["request_id"] * 4)
         self.assertEqual(
             set(calls),
             {"0013_durable_source_range_capture.sql", "0014_transcript_span_fold.sql"},
         )
-        # No later function sets such a request id for row security to match.
+        # Only the two raw functions and fold were reissued, with the same request keys.
+        self.assertCountEqual(
+            re.findall(r"'memoriesql\.(\w+_request_id)'", guard),
+            ["raw_detail_request_id", "raw_inspection_request_id"] * 3,
+        )
         for path in sorted(MIGRATIONS.glob("*.sql")):
-            if path.name[:4] > "0014":
+            if path.name[:4] > "0014" and path.name != live:
                 self.assertNotRegex(path.read_text(), r"'memoriesql\.\w+_request_id'")
 
     def test_attribution_is_private_insert_only_and_default_deny(self) -> None:

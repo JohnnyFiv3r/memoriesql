@@ -23,6 +23,7 @@ from psycopg.errors import (
 from pydantic import BaseModel
 
 from memoriesql.application.relation_inspection import InspectBeadRelationsV2
+from memoriesql.application.relation_lifecycle import ReadClaimCandidates
 from memoriesql.application.stored_bead_inspection import (
     InspectStoredBead,
     ReadStoredBeadEvidence,
@@ -30,10 +31,14 @@ from memoriesql.application.stored_bead_inspection import (
 from memoriesql.infrastructure.postgres.relation_assessment import (
     PostgresRelationAssessments,
 )
+from memoriesql.infrastructure.postgres.relation_lifecycle import (
+    PostgresRelationLifecycle,
+)
 from memoriesql.infrastructure.postgres.stored_bead_inspection import (
     PostgresStoredBeadInspection,
 )
 from memoriesql.infrastructure.results_broker.wire import (
+    CLAIM_READ_UNAVAILABLE,
     READ_FAILED_REPLY,
     READ_OPERATIONS,
     READ_UNAVAILABLE_REPLY,
@@ -45,6 +50,7 @@ _REQUESTS: dict[str, type[BaseModel]] = {
     "inspect": InspectStoredBead,
     "source": ReadStoredBeadEvidence,
     "relations": InspectBeadRelationsV2,
+    "claim_candidates": ReadClaimCandidates,
 }
 
 
@@ -57,17 +63,26 @@ def read_core(
     workspace_id: UUID,
 ) -> bytes:
     """Run one existing reader for the authenticated principal; never raises."""
+    failed = (
+        CLAIM_READ_UNAVAILABLE if command == "claim_candidates" else READ_FAILED_REPLY
+    )
     model = _REQUESTS.get(command)
     if command not in READ_OPERATIONS or model is None:
-        return READ_FAILED_REPLY
+        return failed
     try:
         parsed = model.model_validate_json(request)
     except ValueError:
-        return READ_FAILED_REPLY
+        return failed
     result: BaseModel
     try:
         with connect() as connection:
-            if isinstance(parsed, InspectBeadRelationsV2):
+            if isinstance(parsed, ReadClaimCandidates):
+                result = PostgresRelationLifecycle(
+                    connection,
+                    credential_sha256=credential_sha256,
+                    workspace_id=workspace_id,
+                ).read_claim_candidates(parsed)
+            elif isinstance(parsed, InspectBeadRelationsV2):
                 result = PostgresRelationAssessments(
                     connection,
                     credential_sha256=credential_sha256,
@@ -84,18 +99,22 @@ def read_core(
                 elif isinstance(parsed, ReadStoredBeadEvidence):
                     result = reader.read(parsed)
                 else:
-                    return READ_FAILED_REPLY
+                    return failed
     except (
         PermissionError,
         InsufficientPrivilege,
         InvalidAuthorizationSpecification,
         NoDataFound,
     ):
-        return READ_UNAVAILABLE_REPLY
+        return (
+            CLAIM_READ_UNAVAILABLE
+            if command == "claim_candidates"
+            else READ_UNAVAILABLE_REPLY
+        )
     except Exception:
         # A failure is never a successful empty result. Hide connection strings,
         # secrets, protected IDs, SQL diagnostics and partial content.
-        return READ_FAILED_REPLY
+        return failed
     payload = result.model_dump(mode="json")
     return json.dumps(
         payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")

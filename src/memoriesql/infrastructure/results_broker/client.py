@@ -12,13 +12,24 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import stat
 import time
 from pathlib import Path
 from uuid import UUID
 
+from memoriesql.application.relation_lifecycle import (
+    CLAIM_CANDIDATES_MAX_BYTES,
+    AvailableClaimCandidates,
+    DiscoverClaimStatements,
+    DiscoveredClaimStatements,
+    ReadClaimCandidates,
+)
+from memoriesql.application.semantic_task_contracts import canonical_json_bytes
 from memoriesql.infrastructure.results_broker.wire import (
+    CLAIM_READ_UNAVAILABLE,
+    DISCOVER_CLAIM_STATEMENTS,
     MAX_FRAME_BYTES,
     READ_OPERATIONS,
     READ_UNAVAILABLE_REPLY,
@@ -67,9 +78,47 @@ class BrokerTransport:
         return self._exchange("handle", request, UNAVAILABLE_REPLY)
 
     def read(self, command: str, request: bytes) -> bytes:
+        if command == DISCOVER_CLAIM_STATEMENTS:
+            return CLAIM_READ_UNAVAILABLE
         if command not in READ_OPERATIONS:
             return READ_UNAVAILABLE_REPLY
-        return self._exchange(command, request, READ_UNAVAILABLE_REPLY)
+        if command != "claim_candidates":
+            return self._exchange(command, request, READ_UNAVAILABLE_REPLY)
+        try:
+            selection = ReadClaimCandidates.model_validate_json(request)
+            reply = self._exchange(command, request, CLAIM_READ_UNAVAILABLE)
+            if len(reply) <= CLAIM_CANDIDATES_MAX_BYTES:
+                result = AvailableClaimCandidates.model_validate_json(reply)
+                if result.matches_source(selection):
+                    encoded = canonical_json_bytes(result.model_dump(mode="json"))
+                    if len(encoded) <= CLAIM_CANDIDATES_MAX_BYTES:
+                        return encoded
+        except ValueError:
+            pass
+        return CLAIM_READ_UNAVAILABLE
+
+    def discover_claim_statements(self, request: bytes, *, bridge_secret: str) -> bytes:
+        """Follow one Rust result as the trusted, separately enrolled Desktop host."""
+        if len(request) > CLAIM_CANDIDATES_MAX_BYTES or not re.fullmatch(
+            "[a-f0-9]{64}", bridge_secret
+        ):
+            return CLAIM_READ_UNAVAILABLE
+        try:
+            selection = DiscoverClaimStatements.model_validate_json(request)
+            # Separate from the request so the proof never enters SQL, receipts or logs.
+            body = bridge_secret.encode("ascii") + b"\n" + request
+            reply = self._exchange(
+                DISCOVER_CLAIM_STATEMENTS, body, CLAIM_READ_UNAVAILABLE
+            )
+            if len(reply) <= CLAIM_CANDIDATES_MAX_BYTES:
+                result = DiscoveredClaimStatements.model_validate_json(reply)
+                if result.matches_request(selection):
+                    encoded = canonical_json_bytes(result.model_dump(mode="json"))
+                    if len(encoded) <= CLAIM_CANDIDATES_MAX_BYTES:
+                        return encoded
+        except ValueError:
+            pass
+        return CLAIM_READ_UNAVAILABLE
 
     def _expected_peer(self) -> int:
         if self._pinned is not None:

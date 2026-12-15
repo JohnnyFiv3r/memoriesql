@@ -7,6 +7,11 @@
     {
       "contract": {
         "authentication": "existing_local_credential_and_workspace_context_for_reads_exact_source_authority_and_client_pairing; operator_database_login_for_init; the query host's service-user configuration for broker commands",
+        "claim_review": {
+          "authority": "Direct local owner credential and workspace only. No paired or broker route.",
+          "record": "RecordClaimEvent v1 with explicit confirmation, target bead, related bead when applicable, expected_last_event_id and exact supporting evidence for each claim.",
+          "result_envelope": "available ClaimEventReceipt v1, unavailable, budget_exhausted or failed. For claim_review_outcome_unknown retain the identical request and key."
+        },
         "client_pairing": {
           "pair": "PairLocalClient / LocalClientPairing v1",
           "result_envelope": "available receipt, unavailable reason or failed reason",
@@ -21,9 +26,15 @@
           "inspect",
           "source",
           "relations",
+          "relationship-review inspect",
+          "relationship-review record",
+          "claims inspect",
+          "claims record",
+          "claim-candidates",
           "sources enroll",
           "sources grant",
           "sources revoke",
+          "sources claim-read",
           "clients pair",
           "clients revoke",
           "init",
@@ -56,10 +67,11 @@
           "secret_delivery": "a new caller-named owner-only file created exclusively before the database call; never printed, logged or accepted as input; removed when nothing commits or on replay; kept and reported as initialization_outcome_unknown when a lost connection leaves the commit unknown"
         },
         "query_host": {
-          "client": "MEMORIESQL_RESULTS_SOCKET selects the local trusted query host for query, result, inspect, source and relations; the client presents only its own paired credential and workspace over a Unix socket whose serving uid it verifies, and never uses a database URL",
+          "client": "MEMORIESQL_RESULTS_SOCKET selects the local trusted query host for query, result, inspect, source, relations and claim-candidates; the client presents only its own paired credential and workspace over a Unix socket whose serving uid it verifies, and never uses a database URL",
           "direct": "without the socket, query and result compose the trusted executor in-process and need the host's own database logins, which are never given to an agent",
           "operator": "broker serve|provision|check|runs|cleanup|close-run run only as the host's service user with its private configuration; each prints one JSON line and exits 0, 2 or 3; serve runs the expired-result cleanup at start and hourly, and cleanup runs it once",
           "paired_agent_reads": {
+            "claim_candidates": "Read the accepted claims and recorded revisions for a statement cited by the paired agent's own result. Requires the owner setting for this source and pairing, current supporting evidence authority and a live result origin.",
             "inspect": "owner_only: the exact stored-bead readers answer resource_unavailable to paired agents",
             "query": "available",
             "relations": "owner_only: the exact stored-bead readers answer resource_unavailable to paired agents",
@@ -71,9 +83,17 @@
           "protocol_version": 1
         },
         "read_contracts": {
+          "claim-candidates": "ReadClaimCandidates v1 with an available or unavailable result",
+          "claims inspect": "OwnerClaimHistory v1 for the local human owner. Checks current claim evidence, change history and derivation access, and reports claim history without graph support or independent roots.",
           "inspect": "InspectStoredBead / StoredBeadInspection v1",
           "relations": "InspectBeadRelationsV2 / BeadRelationsInspectionV2",
+          "relationship-review inspect": "InspectBeadRelationsV3 / BeadRelationsInspectionV3 for the local human owner, including the assessed relationship head, support status, evidence and history.",
           "source": "ReadStoredBeadEvidence / StoredBeadEvidence v1"
+        },
+        "relationship_review": {
+          "authority": "Direct local human credential and workspace with source.raw.read and memory.maintain. No paired or broker route.",
+          "record": "RecordAssessedRelationEvent v1 for an accepted assessment on the selected endpoint. Requires explicit confirmation, a reason, expected_head_token and exact evidence for both endpoints and any originally cited basis. Dispute withholds support, confirm restores eligible support and retract is terminal.",
+          "result_envelope": "available AssessedRelationEventReceipt v1, refused, unavailable, budget_exhausted or failed. For relationship_review_outcome_unknown keep the identical request and key."
         },
         "results": {
           "contract": "memoriesql.agent-sql-results.v1",
@@ -84,6 +104,7 @@
           "trusted_host": "control login, reviewed restricted reader and optional pinned profile hash, configured only in a credential-isolated process; otherwise trusted_query_host_not_configured"
         },
         "source_authority": {
+          "claim-read": "Owner reads or changes the setting for an exact source enrollment and paired client. Updates compare the recorded revision. The initial setting is disabled.",
           "enroll": "EnrollExactSource / ExactSourceEnrollment v1",
           "grant": "GrantExactSource / ExactSourceGrant v1",
           "result_envelope": "available receipt, unavailable reason or failed reason",

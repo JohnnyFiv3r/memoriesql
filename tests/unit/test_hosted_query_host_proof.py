@@ -393,7 +393,17 @@ class HostedQueryHostProof(unittest.TestCase):
             "<actual-hosted-host-invocation>",
             "exec",
         )
-        names = [identity.rsplit(".", 1)[1] for identity in EXPECTED_TEST_IDS]
+        names = [
+            identity.rsplit(".", 1)[1]
+            for identity in EXPECTED_TEST_IDS
+            if identity.startswith("query_host_acceptance.")
+        ]
+        joined = [
+            i.split(".")
+            for i in EXPECTED_TEST_IDS
+            if not i.startswith("query_host_acceptance.")
+        ]
+        self.assertEqual(len(joined), 10)
         cli_case = (
             "test_public_cli_query_and_reuse_cross_real_socket_with_current_authority"
         )
@@ -454,6 +464,16 @@ class HostedQueryHostProof(unittest.TestCase):
                 )
                 if source is not None:
                     (root / "query_host_acceptance.py").write_text(source)
+                modules: dict[str, dict[str, list[str]]] = {}
+                for module, klass, method in joined:
+                    modules.setdefault(module, {}).setdefault(klass, []).append(method)
+                for module, classes in modules.items():
+                    stub = "import unittest\n"
+                    for klass, methods in classes.items():
+                        stub += f"class {klass}(unittest.TestCase):\n"
+                        for method in methods:
+                            stub += f" def {method}(self): pass\n"
+                    (root / f"{module}.py").write_text(stub)
                 # The ordinary shard discovery cannot substitute for this proof.
                 self.assertEqual(
                     unittest.TestLoader().discover(str(root)).countTestCases(), 0
