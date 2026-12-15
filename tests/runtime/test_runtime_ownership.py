@@ -19,14 +19,14 @@ class RuntimeOwnership(unittest.TestCase):
         }
         rows = json.loads(Path("runtime-inventory.json").read_text())["runtime"]
         paths = [row["path"] for row in rows]
-        self.assertEqual(len(paths), 97)
-        self.assertEqual(len(set(paths)), 97)
+        self.assertEqual(len(paths), 99)
+        self.assertEqual(len(set(paths)), 99)
         # Independently reviewed path census, checked before any runtime import.
         self.assertEqual(
             hashlib.sha256(
                 "".join(p + "\n" for p in sorted(paths)).encode()
             ).hexdigest(),
-            "b51ce596c51d25d9c941a2f0e78ad0903417b595f1134f55101374619569d3f8",
+            "3d8838a273673ad0e9ae46bb55fee36b1f1b5209ac79ee9ac219e0f64de439e1",
         )
         for row in rows:
             module_name = (

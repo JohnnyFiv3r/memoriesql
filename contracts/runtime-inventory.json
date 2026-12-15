@@ -140,6 +140,9 @@
       "path": "src/memoriesql/application/engine_intake.py"
     },
     {
+      "path": "src/memoriesql/infrastructure/postgres/engine_capture.py"
+    },
+    {
       "path": "src/memoriesql/infrastructure/postgres/engine_intake.py"
     },
     {
@@ -267,6 +270,9 @@
     },
     {
       "path": "src/memoriesql/infrastructure/results_broker/admin.py"
+    },
+    {
+      "path": "src/memoriesql/infrastructure/results_broker/claim_discovery.py"
     },
     {
       "path": "src/memoriesql/infrastructure/results_broker/client.py"

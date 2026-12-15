@@ -75,6 +75,7 @@ class BrokerConfig(BaseModel):
     control: DatabaseLogin
     reader: DatabaseLogin
     profile_sha256: str | None = None
+    claim_bridge_sha256: str | None = None
 
     @field_validator("socket_path", "state_dir")
     @classmethod
@@ -83,11 +84,11 @@ class BrokerConfig(BaseModel):
             raise ValueError("paths must be absolute and normalized")
         return value
 
-    @field_validator("profile_sha256")
+    @field_validator("profile_sha256", "claim_bridge_sha256")
     @classmethod
     def pinned_digest(cls, value: str | None) -> str | None:
         if value is not None and not _SHA256.fullmatch(value):
-            raise ValueError("profile pin must be 64 lowercase hex")
+            raise ValueError("pin must be 64 lowercase hex")
         return value
 
     def control_conninfo(self) -> str:
@@ -131,6 +132,8 @@ class BrokerConfig(BaseModel):
             },
             "profile_sha256": self.profile_sha256,
         }
+        if self.claim_bridge_sha256 is not None:
+            document["claim_bridge_sha256"] = self.claim_bridge_sha256
         return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 

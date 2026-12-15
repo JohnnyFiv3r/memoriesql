@@ -36,6 +36,13 @@ from memoriesql.infrastructure.postgres.relation_projection import (
 )
 from memoriesql.infrastructure.postgres.transient_retry import run_owned
 
+_OWNER = (
+    " FROM memoriesql.current_authorization_context() AS actor"
+    " WHERE actor.principal_kind = 'human'"
+    " AND memoriesql.current_context_has_capability('source.raw.read')"
+    " AND memoriesql.current_context_has_capability('memory.maintain')"
+)
+
 
 class PostgresAssessedRelationLifecycle:
     def __init__(
@@ -45,7 +52,12 @@ class PostgresAssessedRelationLifecycle:
         self._credential = credential_sha256
         self._workspace = workspace_id
 
-    def record_event(self, command: RecordAssessedRelationEvent) -> EventResult:
+    def record_event(
+        self, command: RecordAssessedRelationEvent, *, owner_only: bool = False
+    ) -> EventResult:
+        query = "SELECT memoriesql.record_assessed_relation_event_v1(%s)"
+        if owner_only:
+            query += _OWNER
         payload = RecordAssessedRelationEvent.model_validate(
             command.model_dump(mode="json")
         )
@@ -66,7 +78,7 @@ class PostgresAssessedRelationLifecycle:
                         requested_workspace_id=self._workspace,
                     )
                     row = self._connection.execute(
-                        "SELECT memoriesql.record_assessed_relation_event_v1(%s)",
+                        query,
                         (Jsonb(payload.model_dump(mode="json")),),
                     ).fetchone()
                     if row is None:
@@ -93,20 +105,30 @@ class PostgresAssessedRelationLifecycle:
                 raise
             return AssessedRelationEventRefusal(error="schema_mismatch")
 
-    def inspect_relations(self, request: InspectBeadRelationsV3) -> InspectionResult:
+    def inspect_relations(
+        self, request: InspectBeadRelationsV3, *, owner_only: bool = False
+    ) -> InspectionResult:
+        query = "SELECT memoriesql.inspect_bead_relations_v3(%s)"
+        if owner_only:
+            query += _OWNER
         payload = InspectBeadRelationsV3.model_validate(request.model_dump(mode="json"))
         try:
             row = read_relation_projection(
                 self._connection,
                 credential_sha256=self._credential,
                 workspace_id=self._workspace,
-                query="SELECT memoriesql.inspect_bead_relations_v3(%s)",
+                query=query,
                 payload=payload.model_dump(mode="json"),
             )
             if len(canonical_json_bytes(row)) > 524288:
                 return RelationInspectionUnavailable(outcome="budget_exhausted")
             return TypeAdapter(InspectionResult).validate_python(row)
-        except (InsufficientPrivilege, InvalidAuthorizationSpecification, NoDataFound):
+        except (
+            PermissionError,
+            InsufficientPrivilege,
+            InvalidAuthorizationSpecification,
+            NoDataFound,
+        ):
             return RelationInspectionUnavailable(outcome="unavailable")
         except (QueryCanceled, LockNotAvailable):
             return RelationInspectionUnavailable(outcome="budget_exhausted")

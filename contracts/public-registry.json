@@ -1656,13 +1656,13 @@
       "version": "2"
     },
     {
-      "canonical_payload_sha256": "984a1899a9ef20a9f9a1239be0bb70b992c7d083f51e34ceaa7e314dcfc4acf2",
+      "canonical_payload_sha256": "d58636dc1aa0500bc9b67fdbbdc1201d8544dc79fde0db20ea1ca4678504aedd",
       "catalog": "cli",
       "classification": "proposed_open_core",
       "id": "memoriesql.core-cli.v1",
       "package_disposition": "include",
       "path": "contracts/records/memoriesql-core-cli-v1.json",
-      "public_sha256": "48cf8fdf645a8a235d0ce07925dc161031e01bbe774dbe6f85ed1ffd54f638a9",
+      "public_sha256": "bccf633970b7daf1e7c0ddcfd9302bb54fed67b0cf75ff3686e68aea018a8924",
       "reason": "Owner-approved public CLI ownership with installed core reads, exact source authority, one-time initialization, local client pairing, governed query/result reuse and explicit pending capabilities.",
       "version": "1"
     },

@@ -40,6 +40,20 @@ EXPECTED_TEST_IDS = (
     "query_host_acceptance.QueryHostAcceptance.test_request_content_never_reaches_replies_or_the_host_log",
     "query_host_acceptance.QueryHostAcceptance.test_restart_redelivers_the_same_result_without_rerun",
     "query_host_acceptance.QueryHostAcceptance.test_sigkill_mid_query_keeps_capacity_until_reader_ends",
+    "query_host_paired_claim_read.PairedClaimRead.test_owner_opt_in_evidence_and_current_replacement",
+    "query_host_engine_capture.EngineCaptureTests.test_enrolled_event_uses_one_worker_and_one_binding",
+    "query_host_engine_capture.EngineCaptureTests.test_loss_before_hydrating_withholds_work",
+    "query_host_engine_capture.EngineCaptureTests.test_loss_during_model_preserves_accounting",
+    "query_host_engine_capture_correction.EngineCaptureCorrectionTests.test_only_reviewed_changes_alter_the_rollout",
+    "query_host_owner_claim_review.OwnerClaimReview.test_agent_retained_claim_checks_later_derivation",
+    "query_host_owner_claim_review.OwnerClaimReview.test_owner_claim_rechecks_expiring_derivation_scope_at_completion",
+    "query_host_owner_claim_review.OwnerClaimReview.test_owner_claim_rechecks_target_write_expiry_with_read_retained",
+    "query_host_owner_claim_review.OwnerClaimReview.test_owner_supplemental_notice_requires_current_origin",
+    "query_host_owner_claim_review.OwnerClaimReview.test_owner_claim_write_reauthorizes_provenance_after_preview",
+    "query_host_owner_claim_review.OwnerClaimReview.test_owner_disputes_confirms_and_retracts_assessed_relationship",
+    "query_host_owner_claim_review.OwnerClaimReview.test_owner_reviews_one_sided_and_basis_only_assessments",
+    "query_host_owner_claim_review.OwnerClaimReview.test_reviews_survive_sessions_and_retractions_preserve_other_branches",
+    "query_host_engine_capture_assessment.EngineCaptureAssessmentTests.test_separate_assessment_and_refused_reverse_preserve_both_claims",
 )
 
 
@@ -84,7 +98,10 @@ def main() -> int:
         return 1
     # The fault injector is support code, not another acceptance module.
     # Require every host oracle AND the real public CLI route exactly once.
-    suite = unittest.defaultTestLoader.loadTestsFromName("query_host_acceptance")
+    # Each suite needs a local socket and a short private path. Keep these
+    # outside the confined shards and require every identity exactly once.
+    modules = list(dict.fromkeys(test.split(".", 1)[0] for test in EXPECTED_TEST_IDS))
+    suite = unittest.defaultTestLoader.loadTestsFromNames(modules)
     actual = Counter(test_ids(suite))
     expected = Counter(EXPECTED_TEST_IDS)
     if actual != expected:

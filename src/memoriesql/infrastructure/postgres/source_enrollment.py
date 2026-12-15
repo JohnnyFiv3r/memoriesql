@@ -13,9 +13,12 @@ from psycopg.errors import (
     QueryCanceled,
 )
 from psycopg.pq import TransactionStatus
+from psycopg.types.json import Jsonb
 
 from memoriesql.application.source_enrollment import (
+    ConfigureEnrollmentClaimRead,
     EnrollExactSource,
+    EnrollmentClaimReadConfiguration,
     ExactSourceEnrollment,
     ExactSourceGrant,
     ExactSourceRevocation,
@@ -148,3 +151,42 @@ class PostgresSourceEnrollment:
             raise PermissionError("source revocation is unavailable") from error
         except (QueryCanceled, LockNotAvailable) as error:
             raise SourceAuthorityBusy("source revocation timed out") from error
+
+    def configure_claim_read(
+        self, request: ConfigureEnrollmentClaimRead
+    ) -> EnrollmentClaimReadConfiguration:
+        """Compare and set one enrollment's explicit owner preference."""
+        self._require_idle()
+        command = ConfigureEnrollmentClaimRead.model_validate(
+            request.model_dump(mode="json", exclude_unset=True)
+        )
+
+        def attempt() -> EnrollmentClaimReadConfiguration:
+            with self._connection.transaction():
+                self._connection.execute(
+                    "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+                )
+                self._begin()
+                row = self._connection.execute(
+                    "SELECT memoriesql.set_enrollment_claim_read_v1(%s)",
+                    (Jsonb(command.model_dump(mode="json", exclude_unset=True)),),
+                ).fetchone()
+                if row is None or row[0] == {
+                    "contract_version": 1,
+                    "outcome": "unavailable",
+                }:
+                    raise PermissionError("claim-read configuration unavailable")
+                receipt = EnrollmentClaimReadConfiguration.model_validate(row[0])
+                if command.expected_revision is not None and (
+                    receipt.enabled != command.enabled
+                    or receipt.revision != command.expected_revision + 1
+                ):
+                    raise ValueError("claim-read configuration receipt mismatch")
+                return receipt
+
+        try:
+            return run_owned(attempt)
+        except InsufficientPrivilege as error:
+            raise PermissionError("claim-read configuration unavailable") from error
+        except (QueryCanceled, LockNotAvailable) as error:
+            raise SourceAuthorityBusy("claim-read configuration timed out") from error
