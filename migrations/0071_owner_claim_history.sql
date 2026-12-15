@@ -1,6 +1,40 @@
 -- Private authorization only. The protected read and transactional owner
 -- edit below use the same claim-family, evidence and derivation checks.
 -- Neither the scope list nor provenance details are a caller-facing result.
+CREATE FUNCTION memoriesql.owner_claim_root_scopes_v1(
+    t uuid, w uuid, bead uuid, known timestamptz, cutoff timestamptz
+) RETURNS uuid[]
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, memoriesql SET row_security = off AS $$
+DECLARE
+    records jsonb;
+    scopes uuid[];
+BEGIN
+    records := memoriesql.qualified_bead_roots_v1(t,bead,known)->'dependencies';
+    -- A past cutoff must never bypass a subsequently established source
+    -- dependency. Only the authorization check looks ahead, not claim state.
+    IF known<cutoff THEN
+        records := records || (memoriesql.qualified_bead_roots_v1(t,bead,cutoff)->'dependencies');
+    END IF;
+    -- M0039 emits a source_event for every visited bead and evidence unit,
+    -- even across a derivation gap where no root IDs can be disclosed.
+    -- Scope is part of the unit/event/source foreign keys. Resolve each
+    -- event from the protected ledger and refuse any missing dependency.
+    SELECT array_agg(DISTINCT e.access_scope_id) INTO scopes
+    FROM (
+        SELECT DISTINCT (d->>'id')::uuid AS event_id
+        FROM jsonb_array_elements(records) d WHERE d->>'kind'='source_event'
+    ) pins
+    LEFT JOIN memoriesql.source_events e ON e.tenant_id=t AND e.workspace_id=w
+      AND e.event_id=pins.event_id;
+    IF scopes IS NULL OR array_position(scopes,NULL) IS NOT NULL THEN
+        RAISE EXCEPTION 'claim_history_unavailable' USING ERRCODE='42501';
+    END IF;
+    RETURN scopes;
+END $$;
+REVOKE ALL ON FUNCTION memoriesql.owner_claim_root_scopes_v1(uuid,uuid,uuid,timestamptz,timestamptz)
+    FROM PUBLIC;
+
 CREATE FUNCTION memoriesql.owner_claim_family_scopes_v1(
     bead uuid, known timestamptz, cutoff timestamptz
 ) RETURNS uuid[]
@@ -16,18 +50,10 @@ BEGIN
     -- withdrawn link is a gap, never proof of independence. Its protected
     -- dependencies are still required. An unrelated assessment candidate or
     -- an incoming copy cannot block the original's own claim history.
-    PERFORM memoriesql.qualified_bead_roots_v1(c.tenant_id,bead,known);
-    -- A past cutoff must never bypass a subsequently established source
-    -- dependency. Only the authorization check looks ahead, not claim state.
-    IF known<cutoff THEN
-        PERFORM memoriesql.qualified_bead_roots_v1(c.tenant_id,bead,cutoff);
-    END IF;
     SELECT ARRAY[b.access_scope_id] INTO STRICT scope_ids FROM memoriesql.beads b
       WHERE b.tenant_id=c.tenant_id AND b.workspace_id=c.workspace_id AND b.bead_id=bead;
-    -- 0070 includes evidence for events displayed at this cutoff as well
-    -- as withdrawals on competing branches that affect the state.
-    PERFORM memoriesql.require_claim_withdrawal_evidence_v1(c.tenant_id,c.workspace_id,bead,known);
-
+    scope_ids := scope_ids || memoriesql.owner_claim_root_scopes_v1(
+        c.tenant_id,c.workspace_id,bead,known,cutoff);
     -- Authorize related statements and their evidence, correction versions,
     -- and authors of disclosed changes. Do not just check the target claim.
     FOR dep IN
@@ -69,24 +95,35 @@ BEGIN
             RAISE EXCEPTION 'claim_history_unavailable' USING ERRCODE='42501';
         END IF;
         IF dep.bead_id<>bead THEN
-            PERFORM memoriesql.qualified_bead_roots_v1(c.tenant_id,dep.bead_id,known);
-            IF known<cutoff THEN
-                PERFORM memoriesql.qualified_bead_roots_v1(c.tenant_id,dep.bead_id,cutoff);
-            END IF;
+            scope_ids := scope_ids || memoriesql.owner_claim_root_scopes_v1(
+                c.tenant_id,c.workspace_id,dep.bead_id,known,cutoff);
         END IF;
         scope_ids := array_append(scope_ids,dep.access_scope_id);
     END LOOP;
 
-    -- An authored decision can concern a separate bead.
-    PERFORM memoriesql.require_claim_withdrawal_evidence_v1(
-        c.tenant_id,c.workspace_id,targets.bead_id,known)
-    FROM (
-        SELECT DISTINCT k.bead_id FROM memoriesql.bead_claim_events e
-        JOIN memoriesql.bead_claims k ON k.tenant_id=e.tenant_id AND k.claim_id=e.claim_id
-        WHERE e.tenant_id=c.tenant_id AND e.workspace_id=c.workspace_id AND e.authoring_bead_id=bead
-          AND e.origin='authored' AND e.recorded_at<=known
-    ) targets;
-    RETURN scope_ids;
+    -- Include a separate target of an authored decision and all withdrawals
+    -- that affect displayed history. A supplemental notice can have its own
+    -- derivation without authoring a claim. Follow its roots, not its family.
+    FOR dep IN
+        WITH targets AS (
+            SELECT bead AS bead_id
+            UNION
+            SELECT k.bead_id FROM memoriesql.bead_claim_events e
+            JOIN memoriesql.bead_claims k ON k.tenant_id=e.tenant_id AND k.claim_id=e.claim_id
+            WHERE e.tenant_id=c.tenant_id AND e.workspace_id=c.workspace_id AND e.authoring_bead_id=bead
+              AND e.origin='authored' AND e.recorded_at<=known
+        )
+        SELECT DISTINCT proof.* FROM targets x
+        CROSS JOIN LATERAL memoriesql.claim_withdrawal_dependencies_v1(
+            c.tenant_id,c.workspace_id,x.bead_id,known) proof
+    LOOP
+        scope_ids := scope_ids || ARRAY[dep.statement_scope,dep.evidence_scope];
+        IF dep.evidence_bead<>bead THEN
+            scope_ids := scope_ids || memoriesql.owner_claim_root_scopes_v1(
+                c.tenant_id,c.workspace_id,dep.evidence_bead,known,cutoff);
+        END IF;
+    END LOOP;
+    RETURN ARRAY(SELECT DISTINCT unnest(scope_ids));
 END $$;
 REVOKE ALL ON FUNCTION memoriesql.owner_claim_family_scopes_v1(uuid,timestamptz,timestamptz)
     FROM PUBLIC;
@@ -206,6 +243,10 @@ BEGIN
     END LOOP;
     result := jsonb_build_object('contract_version',1,'outcome','available','bead_id',bead,
         'known_at',memoriesql.relation_packet_time(known),'claims',claims,'authored_claim_events',judgments);
+    IF octet_length(memoriesql.lifecycle_canonical_json_v1(result))>262144
+       OR clock_timestamp()-started>interval '2 seconds' THEN
+        RAISE EXCEPTION 'claim_history_budget' USING ERRCODE='54000';
+    END IF;
     IF memoriesql.relation_current_authority_v1(c.tenant_id) IS NOT TRUE
        OR memoriesql.current_context_has_capability('source.raw.read') IS NOT TRUE
        OR memoriesql.current_context_has_capability('memory.maintain') IS NOT TRUE
@@ -213,10 +254,6 @@ BEGIN
                   WHERE memoriesql.current_context_scope_time_authorized(id,'read',clock_timestamp()) IS NOT TRUE)
     THEN
         RAISE EXCEPTION 'claim_history_unavailable' USING ERRCODE='42501';
-    END IF;
-    IF octet_length(memoriesql.lifecycle_canonical_json_v1(result))>262144
-       OR clock_timestamp()-started>interval '2 seconds' THEN
-        RAISE EXCEPTION 'claim_history_budget' USING ERRCODE='54000';
     END IF;
     RETURN result;
 EXCEPTION
@@ -242,6 +279,7 @@ DECLARE
     cutoff timestamptz;
     selected uuid[];
     selected_id uuid;
+    write_scopes uuid[] := ARRAY[]::uuid[];
     target memoriesql.bead_claims%ROWTYPE;
     scope_ids uuid[] := ARRAY[]::uuid[];
 BEGIN
@@ -278,6 +316,7 @@ BEGIN
                WHERE s.tenant_id=c.tenant_id AND s.claim_id=selected_id
            )
         THEN RAISE EXCEPTION 'claim_review_unavailable' USING ERRCODE='42501'; END IF;
+        write_scopes:=array_append(write_scopes,target.access_scope_id);
         scope_ids:=scope_ids||memoriesql.owner_claim_family_scopes_v1(target.bead_id,cutoff,cutoff);
     END LOOP;
     IF memoriesql.relation_current_authority_v1(c.tenant_id) IS NOT TRUE
@@ -285,6 +324,8 @@ BEGIN
        OR memoriesql.current_context_has_capability('memory.maintain') IS NOT TRUE
        OR EXISTS (SELECT 1 FROM unnest(scope_ids) x(id)
                   WHERE memoriesql.current_context_scope_time_authorized(id,'read',clock_timestamp()) IS NOT TRUE)
+       OR EXISTS (SELECT 1 FROM unnest(write_scopes) x(id)
+                  WHERE memoriesql.current_context_scope_time_authorized(id,'write',clock_timestamp()) IS NOT TRUE)
     THEN
         RAISE EXCEPTION 'claim_review_unavailable' USING ERRCODE='42501';
     END IF;

@@ -8,11 +8,24 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
+import psycopg
+from psycopg import sql
+from psycopg.errors import InsufficientPrivilege
+
 from memoriesql.application.authorization import LocalCredential
+from memoriesql.application.relation_lifecycle import (
+    InspectBeadRelations,
+    RecordClaimEvent,
+)
+from memoriesql.infrastructure.postgres.relation_lifecycle import (
+    PostgresRelationLifecycle,
+)
+from memoriesql.infrastructure.results_broker.wire import CLAIM_READ_UNAVAILABLE
 
 if TYPE_CHECKING:
     from tests.runtime import query_host_acceptance as host
@@ -87,6 +100,55 @@ class OwnerClaimReview(EngineCaptureHarness):
     def claims(self, bead: UUID, *args: str) -> dict[str, Any]:
         history = self.cli("claims", "inspect", str(bead), *args)
         return {c["slot"]: c for c in history["claims"]}
+
+    def test_agent_retained_claim_checks_later_derivation(self) -> None:
+        f = self.fixture
+        copy = self.capture(
+            "Briefing copied from the Friday rollout plan: staff only.",
+            6,
+            {"briefing": "staff only"},
+        )
+        self.authorize_reads()
+        # Preserve the copy before its dependency can be in the result manifest.
+        anchor = self.follow(copy, self.start()["run_ref"])
+        baseline = self.read(anchor)
+        self.assertEqual([c.slot for c in baseline.candidates], ["briefing"])
+        # The older source arrives late, outside the retained population.
+        original = self.capture(
+            "The Friday rollout plan limits Friday access to staff.",
+            5,
+            {"audience": "staff"},
+        )
+        a, b = copy.bead_id, original.bead_id
+        f.activate_relations(a, (b,), key="owner.assess")
+        f.propose(
+            lambda packet: [
+                f.proposal(
+                    packet,
+                    "derived_from",
+                    f.endpoint(packet, a, 0),
+                    f.endpoint(packet, b, 0),
+                    basis="agent_inferred",
+                )
+            ]
+        )
+        with member_worker(self):
+            f.run_relations()
+        self.assertEqual(self.read(anchor), baseline)
+        self.db.execute(
+            "DELETE FROM memoriesql_claim_guard.fixture WHERE engine_event_id=%s",
+            (original.native_event,),
+        )
+        self.assertEqual(
+            self.transport().read(
+                "claim_candidates", anchor.model_dump_json().encode()
+            ),
+            CLAIM_READ_UNAVAILABLE,
+        )
+        fictional_live_event(
+            self.db, self.source, WORKSPACE, original.native_event, original.text
+        )
+        self.assertEqual(self.read(anchor), baseline)
 
     def test_owner_disputes_confirms_and_retracts_assessed_relationship(self) -> None:
         f = self.fixture
@@ -332,6 +394,308 @@ class OwnerClaimReview(EngineCaptureHarness):
             self.assertCountEqual(final["evidence"], expected)
         self.assertEqual([p["role"] for p in f.frames], ["author", "specialist"])
 
+    def claim_writes(self) -> tuple[int, ...]:
+        row = self.db.execute("""
+            SELECT (SELECT count(*) FROM memoriesql.bead_claim_events),
+                (SELECT count(*) FROM memoriesql.idempotency_receipts
+                   WHERE operation_kind='bead_claim.event.v1'),
+                (SELECT count(*) FROM memoriesql.semantic_evidence_links
+                   WHERE owner_kind='claim_event'),
+                (SELECT count(*) FROM memoriesql.outbox_events
+                   WHERE event_kind='bead_claim.event.v1')
+        """).fetchone()
+        assert row is not None
+        return tuple(row)
+
+    def test_owner_supplemental_notice_requires_current_origin(self) -> None:
+        f = self.fixture
+        target = self.capture("The Friday rollout is on.", 5, {"day": "Friday"})
+        origin = self.capture("The owner withdrew the Friday rollout.", 6, {})
+        notice = self.capture("Copied notice: the Friday rollout was withdrawn.", 7, {})
+        claim_id = UUID(self.claims(target.bead_id)["day"]["claim_id"])
+        f.lifecycle.record_claim_event(
+            RecordClaimEvent(
+                claim_id=claim_id,
+                action="retract",
+                reason="The owner withdrew this plan.",
+                evidence=(target.evidence, notice.evidence),
+                idempotency_key="owner.supplemental-notice",
+            )
+        )
+        baseline = self.cli("claims", "inspect", str(target.bead_id))
+        self.assertEqual(baseline["claims"][0]["state"], "retracted")
+        a, b = notice.bead_id, origin.bead_id
+        f.activate_relations(a, (b,), key="owner.notice-assessment")
+        f.propose(
+            lambda packet: [
+                f.proposal(
+                    packet,
+                    "derived_from",
+                    f.endpoint(packet, a, 0),
+                    f.endpoint(packet, b, 0),
+                    basis="agent_inferred",
+                )
+            ]
+        )
+        with member_worker(self):
+            f.run_relations()
+        prior = ("--known-at", baseline["known_at"])
+        self.assertEqual(
+            self.claims(target.bead_id, *prior)["day"]["state"], "retracted"
+        )
+        self.db.execute(
+            "DELETE FROM memoriesql_claim_guard.fixture WHERE engine_event_id=%s",
+            (origin.native_event,),
+        )
+        for args in ((), prior):
+            self.cli("claims", "inspect", str(target.bead_id), *args, expected=2)
+        fictional_live_event(
+            self.db, self.source, WORKSPACE, origin.native_event, origin.text
+        )
+        self.assertEqual(self.claims(target.bead_id)["day"]["state"], "retracted")
+
+    def test_owner_claim_rechecks_target_write_expiry_with_read_retained(self) -> None:
+        """A target's short write grant expires while its read grant stays live."""
+        f = self.fixture
+        target = self.capture(
+            "The Friday rollout is for staff only.", 6, {"audience": "staff"}
+        )
+        claim = self.claims(target.bead_id)["audience"]
+        command = RecordClaimEvent(
+            claim_id=UUID(claim["claim_id"]),
+            action="reaffirm",
+            reason="The rollout still covers staff only.",
+            evidence=(target.evidence,),
+            idempotency_key="owner.expiring-target-write",
+        )
+        # M0036 created one owner grant for this exact enrollment. Split
+        # write from read/share so only write can expire during the command.
+        ((grant,),) = self.db.execute(
+            "SELECT grant_id FROM memoriesql.access_grants "
+            "WHERE tenant_id=%s AND access_scope_id=%s AND target_principal_id=%s",
+            (f.tenant, self.scope, f.principal),
+        ).fetchall()
+        with self.db.transaction():
+            f.begin()
+            self.db.execute(
+                "SELECT memoriesql.create_access_grant(%s,%s,%s,%s,clock_timestamp(),NULL)",
+                (uuid4(), f.principal, self.scope, ["read", "share"]),
+            )
+
+        # Hold the real traversal's result until the actual lease expires.
+        # The notice distinguishes a completion refusal from an early denial.
+        self.db.execute(
+            sql.SQL("""
+                ALTER FUNCTION memoriesql.owner_claim_family_scopes_v1(uuid,timestamptz,timestamptz)
+                    RENAME TO fixture_write_family_scopes;
+                CREATE FUNCTION memoriesql.owner_claim_family_scopes_v1(
+                    bead uuid, known timestamptz, cutoff timestamptz
+                ) RETURNS uuid[] LANGUAGE plpgsql VOLATILE
+                SET search_path=pg_catalog,memoriesql AS $body$
+                DECLARE result uuid[]; expiry timestamptz;
+                BEGIN
+                    result := memoriesql.fixture_write_family_scopes(bead,known,cutoff);
+                    SELECT expires_at INTO STRICT expiry FROM memoriesql.access_grant_revisions
+                      WHERE grant_id={grant} ORDER BY revision DESC LIMIT 1;
+                    IF expiry > clock_timestamp() AND expiry < clock_timestamp()+interval '2 seconds' THEN
+                        IF memoriesql.current_context_scope_time_authorized(
+                              {target},'write',clock_timestamp()) IS NOT TRUE THEN
+                            RAISE EXCEPTION 'target write expired before traversal finished';
+                        END IF;
+                        PERFORM pg_sleep_until(expiry+interval '10 milliseconds');
+                        IF memoriesql.current_context_scope_time_authorized(
+                              {target},'write',clock_timestamp()) IS NOT FALSE
+                           OR memoriesql.current_context_scope_time_authorized(
+                              {target},'read',clock_timestamp()) IS NOT TRUE THEN
+                            RAISE EXCEPTION 'expected only target write to expire';
+                        END IF;
+                        RAISE NOTICE 'target write expired with read retained';
+                    END IF;
+                    RETURN result;
+                END $body$;
+                REVOKE ALL ON FUNCTION memoriesql.owner_claim_family_scopes_v1(
+                    uuid,timestamptz,timestamptz) FROM PUBLIC;
+            """).format(grant=sql.Literal(grant), target=sql.Literal(self.scope))
+        )
+        revision = 1
+
+        def lease(duration: timedelta) -> None:
+            nonlocal revision
+            with self.db.transaction():
+                f.begin()
+                self.db.execute(
+                    "WITH stamp AS (SELECT clock_timestamp() AS t) SELECT "
+                    "memoriesql.revise_access_grant(%s,%s,%s,'active',t,t+%s,t) FROM stamp",
+                    (grant, revision, ["write"], duration),
+                )
+                revision += 1
+
+        with psycopg.connect(self.login, autocommit=True) as connection:
+            owner = PostgresRelationLifecycle(
+                connection, credential_sha256=f.secret_hash, workspace_id=f.workspace
+            )
+            notices: list[str] = []
+            connection.add_notice_handler(
+                lambda diagnostic: notices.append(diagnostic.message_primary or "")
+            )
+            current = InspectBeadRelations(bead_id=target.bead_id)
+            for replayed in (False, True):
+                before = self.claim_writes()
+                notices.clear()
+                lease(timedelta(milliseconds=1200))
+                with self.assertRaisesRegex(
+                    InsufficientPrivilege, "claim_review_unavailable"
+                ):
+                    owner.record_owner_claim_event(command)
+                self.assertIn("target write expired with read retained", notices)
+                self.assertEqual(self.claim_writes(), before)
+                readable = owner.inspect_owner_claims(current)
+                self.assertEqual(readable.outcome, "available")
+                self.assertEqual(len(readable.claims[0].events), int(replayed))
+                lease(timedelta(hours=1))
+                receipt = owner.record_owner_claim_event(command)
+                self.assertIs(receipt.replayed, replayed)
+                self.assertEqual(
+                    self.claim_writes(),
+                    before if replayed else tuple(count + 1 for count in before),
+                )
+
+    def test_owner_claim_rechecks_expiring_derivation_scope_at_completion(self) -> None:
+        """Expire only a derived-from root after traversal, before disclosure or commit."""
+        f = self.fixture
+        scope, source, grant = self.remote_fixture
+        self.assertNotEqual(scope, self.scope)
+        root = f.remote_bead(
+            "Friday rollout is for staff.",
+            key="owner.origin",
+            scope=scope,
+            source=source,
+        )
+        copy = self.capture(
+            "Briefing copied from the Friday rollout plan: staff only.",
+            6,
+            {"audience": "staff"},
+        )
+        a = copy.bead_id
+        before_link = self.cli("claims", "inspect", str(a))
+        (claim,) = before_link["claims"]
+        f.activate_relations(a, (root,), key="owner.expiry")
+        f.propose(
+            lambda packet: [
+                f.proposal(
+                    packet,
+                    "derived_from",
+                    f.endpoint(packet, a, 0),
+                    f.endpoint(packet, root, 0),
+                    basis="agent_inferred",
+                )
+            ]
+        )
+        with member_worker(self):
+            f.run_relations()
+        (edge,) = self.cli("relationship-review", "inspect", str(a))["relations"]
+        self.assertTrue(edge["support_eligible"])
+        command = RecordClaimEvent(
+            claim_id=UUID(claim["claim_id"]),
+            action="reaffirm",
+            reason="The briefing itself still says staff only.",
+            evidence=(copy.evidence,),
+            idempotency_key="owner.expiring-origin",
+        )
+        current = InspectBeadRelations(bead_id=a)
+        prior = InspectBeadRelations.model_validate(
+            {"bead_id": a, "known_at": before_link["known_at"]}
+        )
+
+        # In this disposable DB, pause only after the unmodified traversal
+        # returns. A notice survives rollback, proving expiry occurred here
+        # rather than before authorization, or via a statement timeout.
+        self.db.execute(
+            sql.SQL("""
+                ALTER FUNCTION memoriesql.owner_claim_family_scopes_v1(uuid,timestamptz,timestamptz)
+                    RENAME TO fixture_owner_claim_family_scopes;
+                CREATE FUNCTION memoriesql.owner_claim_family_scopes_v1(
+                    bead uuid, known timestamptz, cutoff timestamptz
+                ) RETURNS uuid[] LANGUAGE plpgsql VOLATILE
+                SET search_path=pg_catalog,memoriesql AS $body$
+                DECLARE result uuid[]; expiry timestamptz;
+                BEGIN
+                    result := memoriesql.fixture_owner_claim_family_scopes(bead,known,cutoff);
+                    SELECT expires_at INTO STRICT expiry FROM memoriesql.access_grant_revisions
+                      WHERE grant_id={grant} ORDER BY revision DESC LIMIT 1;
+                    IF expiry < clock_timestamp()+interval '2 seconds' THEN
+                        IF memoriesql.current_context_scope_time_authorized(
+                              {root},'read',clock_timestamp()) IS NOT TRUE THEN
+                            RAISE EXCEPTION 'grant expired before traversal finished';
+                        END IF;
+                        PERFORM pg_sleep_until(expiry+interval '10 milliseconds');
+                        IF memoriesql.current_context_scope_time_authorized(
+                              {root},'read',clock_timestamp()) IS NOT FALSE
+                           OR memoriesql.current_context_scope_time_authorized(
+                              {local},'read',clock_timestamp()) IS NOT TRUE THEN
+                            RAISE EXCEPTION 'expected only the root grant to expire';
+                        END IF;
+                        RAISE NOTICE 'owner root grant crossed';
+                    END IF;
+                    RETURN result;
+                END $body$;
+                REVOKE ALL ON FUNCTION memoriesql.owner_claim_family_scopes_v1(
+                    uuid,timestamptz,timestamptz) FROM PUBLIC;
+            """).format(
+                grant=sql.Literal(grant),
+                root=sql.Literal(scope),
+                local=sql.Literal(self.scope),
+            )
+        )
+        revision = 1
+
+        def lease(duration: timedelta) -> None:
+            nonlocal revision
+            with self.db.transaction():
+                row = self.db.execute("SELECT clock_timestamp()").fetchone()
+                assert row is not None
+                (now,) = row
+                f.begin()
+                self.db.execute(
+                    "SELECT memoriesql.revise_access_grant(%s,%s,%s,'active',%s,%s,%s)",
+                    (grant, revision, ["read", "write"], now, now + duration, now),
+                )
+                revision += 1
+
+        with psycopg.connect(self.login, autocommit=True) as connection:
+            owner = PostgresRelationLifecycle(
+                connection, credential_sha256=f.secret_hash, workspace_id=f.workspace
+            )
+            notices: list[str] = []
+            connection.add_notice_handler(
+                lambda diagnostic: notices.append(diagnostic.message_primary or "")
+            )
+            for read in (current, prior):
+                self.assertEqual(owner.inspect_owner_claims(read).outcome, "available")
+                notices.clear()
+                lease(timedelta(milliseconds=1200))
+                hidden = owner.inspect_owner_claims(read)
+                self.assertEqual(hidden.outcome, "unavailable")
+                self.assertFalse(hidden.claims)
+                self.assertIn("owner root grant crossed", notices)
+                lease(timedelta(hours=1))
+            for replayed in (False, True):
+                before = self.claim_writes()
+                notices.clear()
+                lease(timedelta(milliseconds=1200))
+                with self.assertRaisesRegex(
+                    InsufficientPrivilege, "claim_review_unavailable"
+                ):
+                    owner.record_owner_claim_event(command)
+                self.assertIn("owner root grant crossed", notices)
+                self.assertEqual(self.claim_writes(), before)
+                lease(timedelta(hours=1))
+                receipt = owner.record_owner_claim_event(command)
+                self.assertIs(receipt.replayed, replayed)
+            self.assertEqual(
+                len(owner.inspect_owner_claims(current).claims[0].events), 1
+            )
+
     def test_owner_claim_write_reauthorizes_provenance_after_preview(self) -> None:
         """Lose only the unpinned origin while M27 waits for the command key."""
         f = self.fixture
@@ -367,21 +731,8 @@ class OwnerClaimReview(EngineCaptureHarness):
         initial = self.claims(c)["audience"]["claim_id"]
         pa, pc = self.pin(a), self.pin(c)
 
-        def writes() -> tuple[int, ...]:
-            row = self.db.execute("""
-                SELECT (SELECT count(*) FROM memoriesql.bead_claim_events),
-                    (SELECT count(*) FROM memoriesql.idempotency_receipts
-                       WHERE operation_kind='bead_claim.event.v1'),
-                    (SELECT count(*) FROM memoriesql.semantic_evidence_links
-                       WHERE owner_kind='claim_event'),
-                    (SELECT count(*) FROM memoriesql.outbox_events
-                       WHERE event_kind='bead_claim.event.v1')
-            """).fetchone()
-            assert row is not None
-            return tuple(row)
-
         def refuse_at_write(command: tuple[str, ...], body: dict[str, Any]) -> None:
-            before = writes()
+            before = self.claim_writes()
             # This lock is taken after the writer has authorized the exact
             # selected claim(s) and their pins, before checking for replay.
             key = f"{f.tenant}:bead_claim.event.v1:{body['idempotency_key']}"
@@ -420,7 +771,7 @@ class OwnerClaimReview(EngineCaptureHarness):
                         "reason": "resource_unavailable",
                     },
                 )
-            self.assertEqual(writes(), before)
+            self.assertEqual(self.claim_writes(), before)
             fictional_live_event(
                 self.db, self.source, WORKSPACE, original.native_event, original.text
             )
@@ -452,10 +803,10 @@ class OwnerClaimReview(EngineCaptureHarness):
         ):
             with self.subTest(action=body["action"]):
                 refuse_at_write(command, body)
-                before = writes()
+                before = self.claim_writes()
                 recorded = self.cli(*command, body=body)["receipt"]
                 self.assertFalse(recorded["replayed"])
-                after = writes()
+                after = self.claim_writes()
                 self.assertEqual(
                     tuple(x - y for x, y in zip(after, before, strict=True)),
                     (1, 1, len(body["evidence"]), 1),
@@ -465,7 +816,7 @@ class OwnerClaimReview(EngineCaptureHarness):
                     self.cli(*command, body=body)["receipt"],
                     {**recorded, "replayed": True},
                 )
-                self.assertEqual(writes(), after)
+                self.assertEqual(self.claim_writes(), after)
         self.assertEqual(self.claims(c)["audience"]["superseded_by"], [copied])
 
     def test_owner_reviews_one_sided_and_basis_only_assessments(self) -> None:

@@ -403,7 +403,7 @@ class HostedQueryHostProof(unittest.TestCase):
             for i in EXPECTED_TEST_IDS
             if not i.startswith("query_host_acceptance.")
         ]
-        self.assertEqual(len(joined), 10)
+        self.assertEqual(len(joined), 14)
         cli_case = (
             "test_public_cli_query_and_reuse_cross_real_socket_with_current_authority"
         )

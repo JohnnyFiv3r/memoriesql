@@ -265,7 +265,8 @@ class QueryHostHarness(unittest.TestCase):
         )
         self.assertEqual(code, 0, output)
         self.config = load_config(self.config_path)
-        self.scope, source_object, _ = self.fixture.remote_scope()
+        self.remote_fixture = self.fixture.remote_scope()
+        self.scope, source_object, _ = self.remote_fixture
         self.fixture.assertion(scope=self.scope, source_object=source_object)
         self.grant, self.agent_secret = self.pair_agent(AGENT_CAPABILITIES)
         self.agent_hash = LocalCredential(self.agent_secret).sha256()

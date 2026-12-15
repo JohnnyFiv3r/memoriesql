@@ -121,9 +121,11 @@ $$;
 -- The earlier owner reader checked additional withdrawal evidence only.
 -- Every returned lifecycle decision also depends on its own evidence. Apply
 -- the same current checks to those links at any requested historical cutoff.
-CREATE OR REPLACE FUNCTION memoriesql.require_claim_withdrawal_evidence_v1(
+-- Retain both the statement and evidence scopes for readers which must
+-- recheck expiring grants at completion, after this traversal has finished.
+CREATE FUNCTION memoriesql.claim_withdrawal_dependencies_v1(
     t uuid, w uuid, inspected_bead uuid, known timestamptz
-) RETURNS void
+) RETURNS TABLE (evidence_bead uuid, statement_scope uuid, evidence_scope uuid)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, memoriesql SET row_security = off AS $$
 DECLARE
@@ -170,7 +172,8 @@ BEGIN
                     e.related_claim_id=c.claim_id AND e.action IN ('dispute','resolve_dispute'))
             WHERE e.tenant_id=t AND e.workspace_id=w AND e.recorded_at<=known
         )
-        SELECT DISTINCT s.statement_id, s.access_scope_id,
+        SELECT DISTINCT s.bead_id, s.statement_id, s.access_scope_id,
+            evidence_event.access_scope_id AS evidence_scope_id,
             statement_event.source_object_id AS statement_source_id,
             evidence_event.source_object_id AS evidence_source_id
         FROM visible_events AS e
@@ -200,7 +203,21 @@ BEGIN
         IF dependency.evidence_source_id <> dependency.statement_source_id THEN
             PERFORM memoriesql.revisiting_source_authorize(dependency.evidence_source_id);
         END IF;
+        RETURN QUERY SELECT dependency.bead_id,dependency.access_scope_id,dependency.evidence_scope_id;
     END LOOP;
+END;
+$$;
+REVOKE ALL ON FUNCTION memoriesql.claim_withdrawal_dependencies_v1(uuid,uuid,uuid,timestamptz)
+    FROM PUBLIC;
+
+-- Preserve the M0062 signature and privileges for its existing callers.
+CREATE OR REPLACE FUNCTION memoriesql.require_claim_withdrawal_evidence_v1(
+    t uuid, w uuid, inspected_bead uuid, known timestamptz
+) RETURNS void
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, memoriesql SET row_security = off AS $$
+BEGIN
+    PERFORM memoriesql.claim_withdrawal_dependencies_v1(t,w,inspected_bead,known);
 END;
 $$;
 

@@ -102,7 +102,7 @@ GRANT EXECUTE ON FUNCTION memoriesql.set_enrollment_claim_read_v1(jsonb) TO memo
 CREATE FUNCTION memoriesql.enrolled_claim_bead_records_v1(src memoriesql.source_objects,
     bead uuid, version_id uuid, known timestamptz) RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,memoriesql SET row_security=off AS $$
-DECLARE records jsonb;
+DECLARE records jsonb; cutoff timestamptz; dependencies jsonb;
 BEGIN
     records := memoriesql.query_bead_records_v1(src.tenant_id,bead,known);
     IF NOT EXISTS (SELECT 1 FROM jsonb_array_elements(records) r
@@ -112,6 +112,22 @@ BEGIN
        OR EXISTS (SELECT 1 FROM jsonb_array_elements(records) r
            WHERE r->>'kind'='source_object' AND r->>'id' IS DISTINCT FROM src.source_object_id::text)
     THEN RAISE EXCEPTION 'claim_read_unavailable' USING ERRCODE='42501'; END IF;
+    -- The retained result cannot attest a derivation accepted after delivery.
+    -- Authorize both cuts as this agent, keeping the response at its original
+    -- cut. Root identities are internal and cannot widen the enrollment.
+    FOR cutoff IN SELECT DISTINCT unnest(ARRAY[known,statement_timestamp()]) LOOP
+        dependencies := memoriesql.qualified_bead_roots_v2(
+            src.tenant_id,bead,cutoff,'agent')->'dependencies';
+        IF NOT EXISTS (SELECT 1 FROM jsonb_array_elements(dependencies) r
+                       WHERE r->>'kind'='source_event')
+           OR EXISTS (SELECT 1 FROM jsonb_array_elements(dependencies) r
+               WHERE r->>'kind'='source_event' AND NOT EXISTS (
+                   SELECT 1 FROM memoriesql.source_events e
+                   WHERE e.tenant_id=src.tenant_id AND e.workspace_id=src.workspace_id
+                     AND e.event_id=(r->>'id')::uuid AND e.source_object_id=src.source_object_id
+                     AND e.access_scope_id=src.access_scope_id))
+        THEN RAISE EXCEPTION 'claim_read_unavailable' USING ERRCODE='42501'; END IF;
+    END LOOP;
     RETURN records;
 END $$;
 REVOKE ALL ON FUNCTION memoriesql.enrolled_claim_bead_records_v1(memoriesql.source_objects,uuid,uuid,timestamptz) FROM PUBLIC;
