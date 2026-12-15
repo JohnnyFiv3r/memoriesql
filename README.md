@@ -2,22 +2,50 @@
 
 # memoriesQL
 
-**Build memories with meaning.**
+**What did the agent learn, where did it come from, and does it still hold?**
 
-memoriesQL is an open-source, local-first memory foundation for AI agents.
-It preserves authorized evidence in PostgreSQL, supports agent-authored structured
-observations, and keeps those observations connected to the source that supports
-them. Applications can build inspectable memory without making a summary, model
-response or external vector store the source of truth.
+memoriesQL is a local-first PostgreSQL memory system for AI agents. It connects
+each structured observation to the evidence behind it. When someone corrects a
+claim, an authorized reader can follow the change back to its sources and
+inspect what was known at an earlier time.
 
-This repository contains the **provider-neutral open core**: canonical SQL,
-versioned contracts and a Python runtime. It is not the memoriesQL desktop product.
-It is for developers composing their own applications, services and agent hosts.
+Suppose a traveler says “I prefer morning flights” and later adds “For this
+trip, I need to leave after noon.” An agent can record the second statement
+as a trip-specific constraint. A reviewer can inspect both statements and
+their sources before changing the standing preference. The agent or reviewer
+decides what the correction means. The database preserves that decision.
 
-> **Status:** experimental, pre-alpha software. The published package includes
-> the ledger, evidence handling and semantic execution mechanics, qualified with
-> fictional installed-package tests. Installing it does not deliver a configured
-> memory service, a qualified live-provider integration or production recall.
+## Which version should I use?
+
+| Version | What you can explore |
+|---|---|
+| [Published package 0.0.12](#start-with-the-published-package) | Python runtime, PostgreSQL schema 29, evidence handling, authored claims and relation assessment. The packaged CLI inspects contracts. |
+| [Development branch](docs/cli.md) | Core Memory intake, SQL queries, reusable results, relationship review and owner corrections. The repository includes migrations through 0071. Some commands require a specially configured host or owner access. |
+
+Both are experimental. The development features below are unpublished.
+Installing the package does not configure a memory service, a model provider
+or production recall.
+
+## Follow a claim on main
+
+1. **Capture evidence.** [Core Memory](https://github.com/JohnnyFiv3r/Core-Memory)
+   can supply event chunks and type decisions. The [intake layer](docs/engine-intake.md)
+   records what arrived and lets an authorized caller bind source text to
+   evidence. Importing a record alone creates no claim.
+2. **Inspect what changed.** The [headless CLI](docs/cli.md) lets a reviewer
+   trace a stored observation to its source and inspect relationships. An
+   authorized owner can use `claims inspect` with `--known-at` to review
+   earlier claim history. Current access checks still apply.
+3. **Record a correction.** The owner can append an evidence-backed judgment
+   with `claims record`. The write rechecks required sources. Retrying the
+   same accepted request does not duplicate the correction.
+4. **Query the result.** A configured host can submit a restricted SQL
+   `SELECT` against resolved or historical views and revisit a saved result.
+   Agent access through the [trusted query host](docs/trusted-query-host.md)
+   requires a qualified installation.
+
+This repository contains the provider-neutral open core, including SQL,
+versioned contracts and a Python runtime. The Desktop product is separate.
 
 **Technical walkthrough:** [docs/walkthrough.md](docs/walkthrough.md) traces each
 main design decision to the code and tests that implement it, states what that
@@ -115,6 +143,8 @@ rollback or final usage reconciliation.
 
 ## Published, implemented and planned
 
+### Published package history
+
 - **Published:** [0.0.8](https://pypi.org/project/memoriesql/0.0.8/) contains the
   canonical runtime, evidence recovery/revisiting, local mentions, classification,
   stored-result inspection and hard-bounded model-admission interface.
@@ -145,7 +175,7 @@ rollback or final usage reconciliation.
   statements of explicitly pinned accepted beads, covering every pinned pair, and
   accepts a proposal only when a provider-neutral specialist finds that exact
   assertion consistent. Reconsideration is explicit and linked; nothing retries
-  automatically. Assessed relations cannot yet be disputed or retracted, so they
+  automatically. In 0.0.12, assessed relations cannot be disputed or retracted, so they
   are not qualified for live durable use or recall. Schema 28 keeps why canonical
   apply refused an attempt's output ([runtime](docs/runtime.md)). Dependencies are
   unchanged from 0.0.11.
@@ -160,23 +190,13 @@ change. They are not replacements for a published release. Release identity and
 artifact verification live in [release guidance](docs/releasing.md), not in this
 introduction.
 
-The next product proof connects real authorship to visible, authorized source
-inspection. The development CLI can read authorized stored records; agent-led
-recall and richer relationship/maintenance behavior remain separate development
-and qualification goals.
+### SQL development status
 
-The [PR-05 public interface decision packet](docs/agent-sql-results-v1.md) specifies
-agent-authored SQL recall, immutable reusable results and durable branching
-investigation checkpoints. The approved direction also prioritizes
-[assessed-relation lifecycle completion](docs/relation-assessment.md#forward-lifecycle-completion)
-for relation-aware retrieval. The original exact interface has owner approval and independent custody; its
-settings-boundary amendment also has exact-record owner approval and matching
-independent custody reconciliation. Integrated executor safety and useful-workload fit remain
-implementation obligations. Internal closed request/context models and canonical
-typed serialization are described in
-[investigation contract qualification](docs/verification/pr-05-investigation-contracts.md);
-these do not execute queries or persist results/investigations. Retrieval remains
-unqualified; no executable recall capability is added to the published package.
+The [SQL interface design](docs/agent-sql-results-v1.md) describes the broader
+investigation workflow. For commands implemented on `main`, see the
+[CLI reference](docs/cli.md). The [contract checks](docs/verification/pr-05-investigation-contracts.md)
+cover request shapes and serialization. They do not establish production
+query isolation, retrieval quality or support for every planned workflow.
 
 ## Architectural commitments
 
